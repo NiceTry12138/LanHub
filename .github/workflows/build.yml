@@ -14,13 +14,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  version:
-    name: Compute Next Version (+1)
+  cpp-core-test:
+    name: C++ Core Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S cpp_core -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build C++ Core & Tests
+        run: cmake --build build --parallel
+
+      - name: Run C++ Core Unit Tests
+        run: ctest --test-dir build --output-on-failure
+
+  prepare-release:
+    name: Compute Version (+1) & Prepare Release
     runs-on: ubuntu-latest
+    needs: [ cpp-core-test ]
     outputs:
       tag: ${{ steps.bump.outputs.tag }}
       version_name: ${{ steps.bump.outputs.version_name }}
       version_code: ${{ steps.bump.outputs.version_code }}
+      should_release: ${{ steps.bump.outputs.should_release }}
     steps:
       - name: Checkout repository with tags
         uses: actions/checkout@v4
@@ -46,35 +68,33 @@ jobs:
           VERSION_NAME="${MAJOR}.${MINOR}.${PATCH}"
           VERSION_CODE=$((10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH))
 
+          SHOULD_RELEASE="false"
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            SHOULD_RELEASE="true"
+          fi
+
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "Next release version: $TAG (versionCode=$VERSION_CODE)"
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "Next release version: $TAG (versionCode=$VERSION_CODE, release=$SHOULD_RELEASE)"
 
-  cpp-core-test:
-    name: C++ Core Tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ ubuntu-latest, macos-latest ]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Configure CMake
-        run: cmake -S cpp_core -B build -DCMAKE_BUILD_TYPE=Release
-
-      - name: Build C++ Core & Tests
-        run: cmake --build build --parallel
-
-      - name: Run C++ Core Unit Tests
-        run: ctest --test-dir build --output-on-failure
+      - name: Create Release container (direct upload, bypasses Actions artifact quota)
+        if: steps.bump.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            --prerelease \
+            --title "LanHub $RELEASE_TAG" \
+            --generate-notes \
+            --target "${{ github.sha }}"
 
   android-apk:
-    name: Build Android APK (Kotlin + C++ JNI)
+    name: Build & Upload Android APK (${{ needs.prepare-release.outputs.tag }})
     runs-on: ubuntu-latest
-    needs: [ version, cpp-core-test ]
+    needs: [ prepare-release ]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -93,27 +113,26 @@ jobs:
       - name: Build Debug APK
         run: |
           gradle -p apps/android :app:assembleDebug \
-            -PappVersionName="${{ needs.version.outputs.version_name }}" \
-            -PappVersionCode="${{ needs.version.outputs.version_code }}" \
+            -PappVersionName="${{ needs.prepare-release.outputs.version_name }}" \
+            -PappVersionCode="${{ needs.prepare-release.outputs.version_code }}" \
             --stacktrace
 
-      - name: Prepare versioned APK
+      - name: Upload APK directly to GitHub Release
+        if: needs.prepare-release.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           mkdir -p dist
-          cp apps/android/app/build/outputs/apk/debug/app-debug.apk \
-            "dist/LanHub-Android-${{ needs.version.outputs.tag }}.apk"
-
-      - name: Upload Android APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: lanhub-android-apk
-          path: dist/LanHub-Android-${{ needs.version.outputs.tag }}.apk
-          if-no-files-found: error
+          APK_FILE="dist/LanHub-Android-${RELEASE_TAG}.apk"
+          cp apps/android/app/build/outputs/apk/debug/app-debug.apk "$APK_FILE"
+          ls -lh "$APK_FILE"
+          gh release upload "$RELEASE_TAG" "$APK_FILE" --clobber
 
   macos-app:
-    name: Build macOS App (SwiftUI + C++ Core)
+    name: Build & Upload macOS App (${{ needs.prepare-release.outputs.tag }})
     runs-on: macos-latest
-    needs: [ version, cpp-core-test ]
+    needs: [ prepare-release ]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -123,14 +142,14 @@ jobs:
 
       - name: Package LanHub.app Bundle
         env:
-          VERSION_NAME: ${{ needs.version.outputs.version_name }}
-          VERSION_CODE: ${{ needs.version.outputs.version_code }}
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          VERSION_NAME: ${{ needs.prepare-release.outputs.version_name }}
+          VERSION_CODE: ${{ needs.prepare-release.outputs.version_code }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           APP_DIR="dist/LanHub.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
           cp .build/release/LanHubMac "$APP_DIR/Contents/MacOS/LanHubMac"
-          cat > "$APP_DIR/Contents/Info.plist" << EOF
+          sed 's/^          //' > "$APP_DIR/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -154,39 +173,31 @@ jobs:
           </dict>
           </plist>
           EOF
+          plutil -lint "$APP_DIR/Contents/Info.plist"
           cd dist && zip -r "../LanHub-macOS-${RELEASE_TAG}.zip" LanHub.app
 
-      - name: Upload macOS App Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: lanhub-macos-app
-          path: LanHub-macOS-${{ needs.version.outputs.tag }}.zip
-          if-no-files-found: error
+      - name: Upload macOS App directly to GitHub Release
+        if: needs.prepare-release.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          ZIP_FILE="LanHub-macOS-${RELEASE_TAG}.zip"
+          ls -lh "$ZIP_FILE"
+          gh release upload "$RELEASE_TAG" "$ZIP_FILE" --clobber
 
-  release:
-    name: Publish GitHub Release (${{ needs.version.outputs.tag }})
+  finalize-release:
+    name: Finalize Release (${{ needs.prepare-release.outputs.tag }})
     runs-on: ubuntu-latest
-    needs: [ version, android-apk, macos-app ]
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: [ prepare-release, android-apk, macos-app ]
+    if: needs.prepare-release.outputs.should_release == 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Verify release assets
-        run: ls -lh release-assets
-
-      - name: Create GitHub Release
+      - name: Promote Release to Latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          gh release create "$RELEASE_TAG" release-assets/* \
-            --title "LanHub $RELEASE_TAG" \
-            --generate-notes \
-            --target "${{ github.sha }}"
+          gh release edit "$RELEASE_TAG" --prerelease=false --latest
