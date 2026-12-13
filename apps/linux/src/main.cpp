@@ -4,12 +4,14 @@
 #include <gtk/gtk.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -122,12 +124,13 @@ private:
             auto colon = line.find(':');
             if (colon == std::string::npos) continue;
             std::string iface = line.substr(0, colon);
-            iface.erase(0, iface.find_first_not_of(" \t"));
+            auto first = iface.find_first_not_of(" \t");
+            if (first != std::string::npos) iface.erase(0, first);
             if (iface == "lo" || iface.rfind("docker", 0) == 0 || iface.rfind("veth", 0) == 0) continue;
 
             std::istringstream ss(line.substr(colon + 1));
-            uint64_t rx_bytes = 0, dummy = 0, tx_bytes = 0;
-            if (ss >> rx_bytes >> dummy >> dummy >> dummy >> dummy >> dummy >> dummy >> dummy >> tx_bytes) {
+            uint64_t rx_bytes = 0, d = 0, tx_bytes = 0;
+            if (ss >> rx_bytes >> d >> d >> d >> d >> d >> d >> d >> tx_bytes) {
                 total_rx += rx_bytes;
                 total_tx += tx_bytes;
             }
@@ -167,11 +170,20 @@ struct AppState {
     std::string last_local_clip;
 };
 
+struct PeerActionCtx {
+    AppState* app = nullptr;
+    std::string target;
+};
+
 struct UiEventData {
     AppState* app = nullptr;
     LanhubEventType type = LANHUB_EVENT_LOG;
     std::string payload;
 };
+
+void free_peer_action_ctx(gpointer ud, GClosure*) {
+    delete static_cast<PeerActionCtx*>(ud);
+}
 
 void append_log(AppState* app, const std::string& level, const std::string& msg) {
     if (!app || !app->log_buffer) return;
@@ -224,6 +236,63 @@ void close_pin_dialog(AppState* app) {
     }
 }
 
+void on_pin_display_response(GtkDialog* d, gint resp, gpointer ud) {
+    auto* ctx = static_cast<PeerActionCtx*>(ud);
+    if (resp == GTK_RESPONSE_CANCEL || resp == GTK_RESPONSE_DELETE_EVENT) {
+        lanhub_cancel_pair(ctx->app->handle, ctx->target.c_str());
+    }
+    if (ctx->app->active_pin_dialog == GTK_WIDGET(d)) {
+        ctx->app->active_pin_dialog = nullptr;
+    }
+    gtk_widget_destroy(GTK_WIDGET(d));
+}
+
+void on_pair_btn_clicked(GtkButton*, gpointer ud) {
+    auto* ctx = static_cast<PeerActionCtx*>(ud);
+    lanhub_start_pair(ctx->app->handle, ctx->target.c_str());
+}
+
+void on_send_img_peer_clicked(GtkButton*, gpointer ud) {
+    auto* ctx = static_cast<PeerActionCtx*>(ud);
+    pick_and_send_images(ctx->app, ctx->target);
+}
+
+void on_unpair_btn_clicked(GtkButton*, gpointer ud) {
+    auto* ctx = static_cast<PeerActionCtx*>(ud);
+    lanhub_unpair(ctx->app->handle, ctx->target.c_str());
+}
+
+void on_scan_clicked(GtkButton*, gpointer ud) {
+    lanhub_trigger_scan(static_cast<AppState*>(ud)->handle);
+}
+
+void on_send_img_all_clicked(GtkButton*, gpointer ud) {
+    pick_and_send_images(static_cast<AppState*>(ud), "");
+}
+
+void on_push_clip_clicked(GtkButton*, gpointer ud) {
+    auto* a = static_cast<AppState*>(ud);
+    GtkClipboard* cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    gchar* txt = gtk_clipboard_wait_for_text(cb);
+    if (txt && txt[0] != '\0') {
+        a->last_local_clip = txt;
+        lanhub_send_clipboard_text(a->handle, txt);
+        g_free(txt);
+        return;
+    }
+    if (txt) g_free(txt);
+    GdkPixbuf* pb = gtk_clipboard_wait_for_image(cb);
+    if (pb) {
+        gchar* png_buf = nullptr;
+        gsize png_len = 0;
+        if (gdk_pixbuf_save_to_buffer(pb, &png_buf, &png_len, "png", nullptr, nullptr)) {
+            lanhub_send_clipboard_image(a->handle, reinterpret_cast<const uint8_t*>(png_buf), png_len);
+            g_free(png_buf);
+        }
+        g_object_unref(pb);
+    }
+}
+
 void show_pin_display_dialog(AppState* app, const std::string& peer_name, const std::string& session_id, const std::string& pin) {
     close_pin_dialog(app);
     std::string fmt_pin = pin.size() == 6 ? (pin.substr(0, 3) + " " + pin.substr(3)) : pin;
@@ -238,25 +307,11 @@ void show_pin_display_dialog(AppState* app, const std::string& peer_name, const 
     );
     app->active_pin_dialog = dlg;
 
-    auto* sid_copy = new std::string(session_id);
     g_signal_connect_data(
         dlg, "response",
-        G_CALLBACK(+[](GtkDialog* d, gint resp, gpointer ud) {
-            auto* pair_data = static_cast<std::pair<AppState*, std::string*>*>(ud);
-            if (resp == GTK_RESPONSE_CANCEL || resp == GTK_RESPONSE_DELETE_EVENT) {
-                lanhub_cancel_pair(pair_data->first->handle, pair_data->second->c_str());
-            }
-            if (pair_data->first->active_pin_dialog == GTK_WIDGET(d)) {
-                pair_data->first->active_pin_dialog = nullptr;
-            }
-            gtk_widget_destroy(GTK_WIDGET(d));
-        }),
-        new std::pair<AppState*, std::string*>(app, sid_copy),
-        +[](gpointer ud, GClosure*) {
-            auto* p = static_cast<std::pair<AppState*, std::string*>*>(ud);
-            delete p->second;
-            delete p;
-        },
+        G_CALLBACK(on_pin_display_response),
+        new PeerActionCtx{app, session_id},
+        free_peer_action_ctx,
         static_cast<GConnectFlags>(0)
     );
     gtk_widget_show_all(dlg);
@@ -348,42 +403,30 @@ void rebuild_peers_ui(AppState* app, const std::string& payload) {
         GtkWidget* btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         if (!paired) {
             GtkWidget* pair_btn = gtk_button_new_with_label("6位PIN配对");
-            auto* ctx = new std::pair<AppState*, std::string>(app, id);
             g_signal_connect_data(
                 pair_btn, "clicked",
-                G_CALLBACK(+[](GtkButton*, gpointer ud) {
-                    auto* p = static_cast<std::pair<AppState*, std::string>*>(ud);
-                    lanhub_start_pair(p->first->handle, p->second.c_str());
-                }),
-                ctx,
-                +[](gpointer ud, GClosure*) { delete static_cast<std::pair<AppState*, std::string>*>(ud); },
+                G_CALLBACK(on_pair_btn_clicked),
+                new PeerActionCtx{app, id},
+                free_peer_action_ctx,
                 static_cast<GConnectFlags>(0)
             );
             gtk_box_pack_start(GTK_BOX(btns), pair_btn, FALSE, FALSE, 0);
         } else {
             GtkWidget* img_btn = gtk_button_new_with_label("发图");
             gtk_widget_set_sensitive(img_btn, connected ? TRUE : FALSE);
-            auto* ctx1 = new std::pair<AppState*, std::string>(app, id);
             g_signal_connect_data(
                 img_btn, "clicked",
-                G_CALLBACK(+[](GtkButton*, gpointer ud) {
-                    auto* p = static_cast<std::pair<AppState*, std::string>*>(ud);
-                    pick_and_send_images(p->first, p->second);
-                }),
-                ctx1,
-                +[](gpointer ud, GClosure*) { delete static_cast<std::pair<AppState*, std::string>*>(ud); },
+                G_CALLBACK(on_send_img_peer_clicked),
+                new PeerActionCtx{app, id},
+                free_peer_action_ctx,
                 static_cast<GConnectFlags>(0)
             );
             GtkWidget* unpair_btn = gtk_button_new_with_label("取消配对");
-            auto* ctx2 = new std::pair<AppState*, std::string>(app, id);
             g_signal_connect_data(
                 unpair_btn, "clicked",
-                G_CALLBACK(+[](GtkButton*, gpointer ud) {
-                    auto* p = static_cast<std::pair<AppState*, std::string>*>(ud);
-                    lanhub_unpair(p->first->handle, p->second.c_str());
-                }),
-                ctx2,
-                +[](gpointer ud, GClosure*) { delete static_cast<std::pair<AppState*, std::string>*>(ud); },
+                G_CALLBACK(on_unpair_btn_clicked),
+                new PeerActionCtx{app, id},
+                free_peer_action_ctx,
                 static_cast<GConnectFlags>(0)
             );
             gtk_box_pack_start(GTK_BOX(btns), img_btn, FALSE, FALSE, 0);
@@ -420,8 +463,11 @@ gboolean process_ui_event(gpointer raw) {
             break;
         case LANHUB_EVENT_PAIR_RESULT:
             close_pin_dialog(app);
-            append_log(app, fields["success"] == "true" ? "INFO" : "WARN",
-                       fields["success"] == "true" ? ("Paired with " + fields["peer_name"]) : ("Pair failed: " + fields["error"]));
+            append_log(
+                app,
+                fields["success"] == "true" ? "INFO" : "WARN",
+                fields["success"] == "true" ? ("Paired with " + fields["peer_name"]) : ("Pair failed: " + fields["error"])
+            );
             break;
         case LANHUB_EVENT_CLIPBOARD_RECEIVED: {
             std::string kind = fields["kind"];
@@ -554,13 +600,9 @@ int main(int argc, char** argv) {
     app.status_label = gtk_label_new("正在启动...");
     gtk_label_set_xalign(GTK_LABEL(app.status_label), 0.0f);
     GtkWidget* scan_btn = gtk_button_new_with_label("重新扫描");
-    g_signal_connect(scan_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer ud) {
-        lanhub_trigger_scan(static_cast<AppState*>(ud)->handle);
-    }), &app);
+    g_signal_connect(scan_btn, "clicked", G_CALLBACK(on_scan_clicked), &app);
     GtkWidget* send_img_btn = gtk_button_new_with_label("发送原图");
-    g_signal_connect(send_img_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer ud) {
-        pick_and_send_images(static_cast<AppState*>(ud), "");
-    }), &app);
+    g_signal_connect(send_img_btn, "clicked", G_CALLBACK(on_send_img_all_clicked), &app);
     gtk_box_pack_start(GTK_BOX(top), app.status_label, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(top), send_img_btn, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(top), scan_btn, FALSE, FALSE, 0);
@@ -569,49 +611,25 @@ int main(int argc, char** argv) {
     GtkWidget* tabs = gtk_notebook_new();
     gtk_box_pack_start(GTK_BOX(root), tabs, TRUE, TRUE, 0);
 
-    // Tab 1: Devices
     GtkWidget* peers_scroll = gtk_scrolled_window_new(nullptr, nullptr);
     app.peers_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_container_set_border_width(GTK_CONTAINER(app.peers_box), 8);
     gtk_container_add(GTK_CONTAINER(peers_scroll), app.peers_box);
     gtk_notebook_append_page(GTK_NOTEBOOK(tabs), peers_scroll, gtk_label_new("设备列表"));
 
-    // Tab 2: Notifications
     GtkWidget* notifs_scroll = gtk_scrolled_window_new(nullptr, nullptr);
     app.notifs_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_container_set_border_width(GTK_CONTAINER(app.notifs_box), 8);
     gtk_container_add(GTK_CONTAINER(notifs_scroll), app.notifs_box);
     gtk_notebook_append_page(GTK_NOTEBOOK(tabs), notifs_scroll, gtk_label_new("消息通知"));
 
-    // Tab 3: Clipboard
     GtkWidget* clip_tab = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(clip_tab), 8);
     GtkWidget* clip_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     app.auto_apply_check = gtk_check_button_new_with_label("收到后自动写入本机剪贴板");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app.auto_apply_check), TRUE);
     GtkWidget* push_clip_btn = gtk_button_new_with_label("推送本机剪贴板");
-    g_signal_connect(push_clip_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer ud) {
-        auto* a = static_cast<AppState*>(ud);
-        GtkClipboard* cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
-        gchar* txt = gtk_clipboard_wait_for_text(cb);
-        if (txt && txt[0] != '\0') {
-            a->last_local_clip = txt;
-            lanhub_send_clipboard_text(a->handle, txt);
-            g_free(txt);
-            return;
-        }
-        if (txt) g_free(txt);
-        GdkPixbuf* pb = gtk_clipboard_wait_for_image(cb);
-        if (pb) {
-            gchar* png_buf = nullptr;
-            gsize png_len = 0;
-            if (gdk_pixbuf_save_to_buffer(pb, &png_buf, &png_len, "png", nullptr, nullptr)) {
-                lanhub_send_clipboard_image(a->handle, reinterpret_cast<const uint8_t*>(png_buf), png_len);
-                g_free(png_buf);
-            }
-            g_object_unref(pb);
-        }
-    }), &app);
+    g_signal_connect(push_clip_btn, "clicked", G_CALLBACK(on_push_clip_clicked), &app);
     gtk_box_pack_start(GTK_BOX(clip_bar), app.auto_apply_check, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(clip_bar), push_clip_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(clip_tab), clip_bar, FALSE, FALSE, 0);
@@ -621,14 +639,12 @@ int main(int argc, char** argv) {
     gtk_box_pack_start(GTK_BOX(clip_tab), clip_scroll, TRUE, TRUE, 0);
     gtk_notebook_append_page(GTK_NOTEBOOK(tabs), clip_tab, gtk_label_new("剪贴板"));
 
-    // Tab 4: Image Transfer
     GtkWidget* tx_scroll = gtk_scrolled_window_new(nullptr, nullptr);
     app.transfers_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_container_set_border_width(GTK_CONTAINER(app.transfers_box), 8);
     gtk_container_add(GTK_CONTAINER(tx_scroll), app.transfers_box);
     gtk_notebook_append_page(GTK_NOTEBOOK(tabs), tx_scroll, gtk_label_new("图片互传"));
 
-    // Tab 5: Logs
     GtkWidget* log_scroll = gtk_scrolled_window_new(nullptr, nullptr);
     GtkWidget* log_view = gtk_text_view_new();
     gtk_text_view_set_editable(GTK_TEXT_VIEW(log_view), FALSE);

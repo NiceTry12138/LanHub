@@ -339,7 +339,6 @@ jobs:
       - name: Setup HarmonyOS Command Line Tools
         uses: ErBWs/setup-ohos@v2
         with:
-          version: latest
           cache: true
 
       - name: Inject Version & Build Unsigned HAP
@@ -358,7 +357,7 @@ jobs:
           '
           cd apps/harmonyos
           ohpm install --all
-          hvigorw --mode module -p module=entry@default -p product=default assembleHap --no-daemon
+          hvigorw --mode module -p module=entry@default -p product=default assembleHap --no-daemon --accept-license || hvigorw --mode module -p module=entry@default -p product=default assembleHap --no-daemon
           HAP_SRC=$(find entry/build -name "*.hap" | head -n 1)
           echo "Built HAP: $HAP_SRC"
           cp "$HAP_SRC" "../../LanHub-HarmonyOS-unsigned-${RELEASE_TAG}.hap"
