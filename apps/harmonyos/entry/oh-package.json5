@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "LanHub HarmonyOS entry module",
+  "main": "",
+  "dependencies": {
+    "liblanhub_napi.so": "file:./src/main/cpp/types/liblanhub_napi"
+  }
+}

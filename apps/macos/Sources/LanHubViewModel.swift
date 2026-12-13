@@ -320,7 +320,6 @@ final class LanHubViewModel: ObservableObject {
 
     func applyClipboardItemToLocal(_ item: ClipboardHistoryItem) {
         let pb = NSPasteboard.general
-        ignoreNextPasteboardChange = true
         pb.clearContents()
         if item.kind == "text" {
             pb.setString(item.text, forType: .string)

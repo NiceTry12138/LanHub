@@ -74,6 +74,7 @@ std::string LanhubEngine::os_type_to_string(LanhubOsType os) {
         case LANHUB_OS_IOS: return "ios";
         case LANHUB_OS_WINDOWS: return "windows";
         case LANHUB_OS_LINUX: return "linux";
+        case LANHUB_OS_HARMONYOS: return "harmonyos";
         default: return "unknown";
     }
 }

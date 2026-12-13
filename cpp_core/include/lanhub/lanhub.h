@@ -8,6 +8,16 @@
 extern "C" {
 #endif
 
+#if defined(_WIN32) && defined(LANHUB_SHARED)
+#  if defined(LANHUB_EXPORTS)
+#    define LANHUB_API __declspec(dllexport)
+#  else
+#    define LANHUB_API __declspec(dllimport)
+#  endif
+#else
+#  define LANHUB_API
+#endif
+
 typedef struct LanhubHandle LanhubHandle;
 
 typedef enum LanhubOsType {
@@ -16,7 +26,8 @@ typedef enum LanhubOsType {
     LANHUB_OS_ANDROID = 2,
     LANHUB_OS_IOS = 3,
     LANHUB_OS_WINDOWS = 4,
-    LANHUB_OS_LINUX = 5
+    LANHUB_OS_LINUX = 5,
+    LANHUB_OS_HARMONYOS = 6
 } LanhubOsType;
 
 typedef enum LanhubEventType {
@@ -54,39 +65,39 @@ typedef void (*LanhubEventCallback)(
 );
 
 /* Lifecycle */
-LanhubHandle* lanhub_create(const LanhubConfig* config);
-void lanhub_destroy(LanhubHandle* handle);
+LANHUB_API LanhubHandle* lanhub_create(const LanhubConfig* config);
+LANHUB_API void lanhub_destroy(LanhubHandle* handle);
 
-int32_t lanhub_start(LanhubHandle* handle);
-void lanhub_stop(LanhubHandle* handle);
+LANHUB_API int32_t lanhub_start(LanhubHandle* handle);
+LANHUB_API void lanhub_stop(LanhubHandle* handle);
 
-void lanhub_set_event_callback(
+LANHUB_API void lanhub_set_event_callback(
     LanhubHandle* handle,
     LanhubEventCallback callback,
     void* user_data
 );
 
 /* Discovery & Status */
-void lanhub_trigger_scan(LanhubHandle* handle);
-void lanhub_update_local_status(LanhubHandle* handle, const LanhubLocalStatus* status);
-void lanhub_update_local_notifications(LanhubHandle* handle, const char* notifications_json);
+LANHUB_API void lanhub_trigger_scan(LanhubHandle* handle);
+LANHUB_API void lanhub_update_local_status(LanhubHandle* handle, const LanhubLocalStatus* status);
+LANHUB_API void lanhub_update_local_notifications(LanhubHandle* handle, const char* notifications_json);
 
 /* 6-digit PIN Pairing & Trust */
-int32_t lanhub_start_pair(LanhubHandle* handle, const char* peer_device_id);
-int32_t lanhub_submit_pair_pin(LanhubHandle* handle, const char* session_id, const char* pin);
-int32_t lanhub_cancel_pair(LanhubHandle* handle, const char* session_id);
-int32_t lanhub_unpair(LanhubHandle* handle, const char* peer_device_id);
+LANHUB_API int32_t lanhub_start_pair(LanhubHandle* handle, const char* peer_device_id);
+LANHUB_API int32_t lanhub_submit_pair_pin(LanhubHandle* handle, const char* session_id, const char* pin);
+LANHUB_API int32_t lanhub_cancel_pair(LanhubHandle* handle, const char* session_id);
+LANHUB_API int32_t lanhub_unpair(LanhubHandle* handle, const char* peer_device_id);
 
 /* Clipboard Sharing (Text & PNG Image) */
-int32_t lanhub_send_clipboard_text(LanhubHandle* handle, const char* text);
-int32_t lanhub_send_clipboard_image(
+LANHUB_API int32_t lanhub_send_clipboard_text(LanhubHandle* handle, const char* text);
+LANHUB_API int32_t lanhub_send_clipboard_image(
     LanhubHandle* handle,
     const uint8_t* png_bytes,
     size_t png_len
 );
 
 /* Original Image File Transfer (peer_device_id == NULL/empty broadcasts to all paired peers) */
-int32_t lanhub_send_image_file(
+LANHUB_API int32_t lanhub_send_image_file(
     LanhubHandle* handle,
     const char* peer_device_id,
     const char* file_path,
@@ -94,11 +105,11 @@ int32_t lanhub_send_image_file(
 );
 
 /* Inspection */
-const char* lanhub_get_device_id(const LanhubHandle* handle);
-const char* lanhub_get_fingerprint_short(const LanhubHandle* handle);
-uint16_t lanhub_get_service_port(const LanhubHandle* handle);
-char* lanhub_get_peers_json(LanhubHandle* handle);
-void lanhub_free_string(char* str);
+LANHUB_API const char* lanhub_get_device_id(const LanhubHandle* handle);
+LANHUB_API const char* lanhub_get_fingerprint_short(const LanhubHandle* handle);
+LANHUB_API uint16_t lanhub_get_service_port(const LanhubHandle* handle);
+LANHUB_API char* lanhub_get_peers_json(LanhubHandle* handle);
+LANHUB_API void lanhub_free_string(char* str);
 
 #ifdef __cplusplus
 }

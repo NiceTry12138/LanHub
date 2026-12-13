@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=LanHub
+Comment=Local-network device hub for clipboard, photo sharing, and live status
+Exec=lanhub
+Icon=lanhub
+Terminal=false
+Categories=Network;Utility;

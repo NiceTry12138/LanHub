@@ -1,0 +1,36 @@
+name: LanHubiOS
+options:
+  bundleIdPrefix: com.lanhub
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  LanHubiOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+      - path: ../../cpp_core/src
+        compilerFlags:
+          - -std=c++20
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: LanHub
+        PRODUCT_BUNDLE_IDENTIFIER: com.lanhub.ios
+        MARKETING_VERSION: $(APP_VERSION_NAME)
+        CURRENT_PROJECT_VERSION: $(APP_VERSION_CODE)
+        SWIFT_VERSION: "5.9"
+        CLANG_CXX_LANGUAGE_STANDARD: c++20
+        CLANG_CXX_LIBRARY: libc++
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/LanHub-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/../../cpp_core/include
+          - $(SRCROOT)/../../cpp_core/src
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        TARGETED_DEVICE_FAMILY: "1,2"

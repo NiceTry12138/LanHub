@@ -1,0 +1,4 @@
+{
+  "name": "liblanhub_napi.so",
+  "types": "./index.d.ts"
+}

@@ -1,0 +1,12 @@
+export const init: (deviceName: string, dataDir: string, callback: (eventType: number, json: string) => void) => boolean;
+export const start: () => boolean;
+export const stop: () => void;
+export const triggerScan: () => void;
+export const updateStatus: (batteryPct: number, isCharging: boolean, rxBps: number, txBps: number) => void;
+export const startPair: (peerId: string) => boolean;
+export const submitPin: (sessionId: string, pin: string) => boolean;
+export const cancelPair: (sessionId: string) => void;
+export const unpair: (peerId: string) => void;
+export const sendClipboardText: (text: string) => boolean;
+export const sendImageFile: (peerId: string, filePath: string, displayName: string) => boolean;
+export const getFingerprintShort: () => string;

@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "LanHub LAN device hub" },
+    { "name": "EntryAbility_desc", "value": "LanHub main entry" },
+    { "name": "EntryAbility_label", "value": "LanHub" }
+  ]
+}
