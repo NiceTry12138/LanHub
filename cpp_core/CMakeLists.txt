@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(LANHUB_BUILD_TESTS "Build LanHub C++ Core unit tests" ON)
 
 add_library(lanhub_core STATIC
+    src/aead_transport.cpp
     src/crypto.cpp
     src/discovery.cpp
     src/engine.cpp

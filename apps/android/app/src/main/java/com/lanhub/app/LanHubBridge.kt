@@ -10,6 +10,7 @@ data class PeerDevice(
     val port: Int,
     val fpShort: String,
     val paired: Boolean,
+    val connected: Boolean,
     val batteryPct: Int,
     val isCharging: Boolean,
     val netRxBps: Long,
@@ -17,15 +18,72 @@ data class PeerDevice(
     val unreadNotifications: Int
 )
 
+data class PairPinDisplayEvent(
+    val peerId: String,
+    val peerName: String,
+    val sessionId: String,
+    val pin: String,
+    val expiresInSec: Int
+)
+
+data class PairInputRequiredEvent(
+    val peerId: String,
+    val peerName: String,
+    val sessionId: String
+)
+
+data class PairResultEvent(
+    val peerId: String,
+    val peerName: String,
+    val success: Boolean,
+    val fatal: Boolean,
+    val error: String
+)
+
+data class ClipboardItem(
+    val clipId: String,
+    val kind: String,
+    val sourceName: String,
+    val text: String,
+    val filePath: String,
+    val byteSize: Long,
+    val time: String
+)
+
+data class TransferItem(
+    val transferId: String,
+    val direction: String,
+    val peerName: String,
+    val fileName: String,
+    val bytesTransferred: Long,
+    val totalBytes: Long,
+    val progress: Int,
+    val done: Boolean,
+    val ok: Boolean,
+    val savedPath: String,
+    val error: String,
+    val time: String
+)
+
 class LanHubBridge(
     private val onPeersChanged: (List<PeerDevice>) -> Unit,
-    private val onLog: (level: String, message: String) -> Unit
+    private val onLog: (level: String, message: String) -> Unit,
+    private val onPairPinDisplay: (PairPinDisplayEvent) -> Unit,
+    private val onPairInputRequired: (PairInputRequiredEvent) -> Unit,
+    private val onPairResult: (PairResultEvent) -> Unit,
+    private val onClipboardReceived: (ClipboardItem) -> Unit,
+    private val onTransferProgress: (TransferItem) -> Unit
 ) {
     private var nativePtr: Long = 0L
 
     companion object {
         private const val EVENT_PEERS_CHANGED = 1
         private const val EVENT_LOG = 2
+        private const val EVENT_PAIR_PIN_DISPLAY = 3
+        private const val EVENT_PAIR_RESULT = 4
+        private const val EVENT_CLIPBOARD_RECEIVED = 5
+        private const val EVENT_TRANSFER_PROGRESS = 6
+        private const val EVENT_PAIR_INPUT_REQUIRED = 7
 
         init {
             System.loadLibrary("lanhub_jni")
@@ -38,15 +96,10 @@ class LanHubBridge(
         return nativePtr != 0L
     }
 
-    fun start(): Boolean {
-        if (nativePtr == 0L) return false
-        return nativeStart(nativePtr)
-    }
+    fun start(): Boolean = nativePtr != 0L && nativeStart(nativePtr)
 
     fun stop() {
-        if (nativePtr != 0L) {
-            nativeStop(nativePtr)
-        }
+        if (nativePtr != 0L) nativeStop(nativePtr)
     }
 
     fun destroy() {
@@ -57,9 +110,7 @@ class LanHubBridge(
     }
 
     fun triggerScan() {
-        if (nativePtr != 0L) {
-            nativeTriggerScan(nativePtr)
-        }
+        if (nativePtr != 0L) nativeTriggerScan(nativePtr)
     }
 
     fun updateLocalStatus(
@@ -74,55 +125,140 @@ class LanHubBridge(
         }
     }
 
+    fun updateLocalNotifications(notificationsJson: String) {
+        if (nativePtr != 0L) nativeUpdateLocalNotifications(nativePtr, notificationsJson)
+    }
+
+    fun startPair(peerId: String): Boolean = nativePtr != 0L && nativeStartPair(nativePtr, peerId)
+
+    fun submitPairPin(sessionId: String, pin: String): Boolean =
+        nativePtr != 0L && nativeSubmitPairPin(nativePtr, sessionId, pin)
+
+    fun cancelPair(sessionId: String) {
+        if (nativePtr != 0L) nativeCancelPair(nativePtr, sessionId)
+    }
+
+    fun unpair(peerId: String) {
+        if (nativePtr != 0L) nativeUnpair(nativePtr, peerId)
+    }
+
+    fun sendClipboardText(text: String): Boolean = nativePtr != 0L && nativeSendClipboardText(nativePtr, text)
+
+    fun sendClipboardImage(pngBytes: ByteArray): Boolean =
+        nativePtr != 0L && nativeSendClipboardImage(nativePtr, pngBytes)
+
+    fun sendImageFile(peerId: String, filePath: String, displayName: String): Boolean =
+        nativePtr != 0L && nativeSendImageFile(nativePtr, peerId, filePath, displayName)
+
     fun getDeviceId(): String = if (nativePtr != 0L) nativeGetDeviceId(nativePtr) else ""
 
     fun getFingerprintShort(): String = if (nativePtr != 0L) nativeGetFingerprintShort(nativePtr) else ""
 
     @Suppress("unused")
     fun onNativeEvent(eventType: Int, jsonPayload: String) {
-        when (eventType) {
-            EVENT_PEERS_CHANGED -> {
-                val peers = parsePeers(jsonPayload)
-                onPeersChanged(peers)
-            }
-            EVENT_LOG -> {
-                try {
+        try {
+            when (eventType) {
+                EVENT_PEERS_CHANGED -> onPeersChanged(parsePeers(jsonPayload))
+                EVENT_LOG -> {
                     val obj = JSONObject(jsonPayload)
                     onLog(obj.optString("level", "info"), obj.optString("message", ""))
-                } catch (_: Exception) {
-                    onLog("info", jsonPayload)
+                }
+                EVENT_PAIR_PIN_DISPLAY -> {
+                    val obj = JSONObject(jsonPayload)
+                    onPairPinDisplay(
+                        PairPinDisplayEvent(
+                            peerId = obj.optString("peer_id"),
+                            peerName = obj.optString("peer_name", "设备"),
+                            sessionId = obj.optString("session_id"),
+                            pin = obj.optString("pin"),
+                            expiresInSec = obj.optInt("expires_in_sec", 60)
+                        )
+                    )
+                }
+                EVENT_PAIR_INPUT_REQUIRED -> {
+                    val obj = JSONObject(jsonPayload)
+                    onPairInputRequired(
+                        PairInputRequiredEvent(
+                            peerId = obj.optString("peer_id"),
+                            peerName = obj.optString("peer_name", "设备"),
+                            sessionId = obj.optString("session_id")
+                        )
+                    )
+                }
+                EVENT_PAIR_RESULT -> {
+                    val obj = JSONObject(jsonPayload)
+                    onPairResult(
+                        PairResultEvent(
+                            peerId = obj.optString("peer_id"),
+                            peerName = obj.optString("peer_name"),
+                            success = obj.optBoolean("success", false),
+                            fatal = obj.optBoolean("fatal", true),
+                            error = obj.optString("error")
+                        )
+                    )
+                }
+                EVENT_CLIPBOARD_RECEIVED -> {
+                    val obj = JSONObject(jsonPayload)
+                    onClipboardReceived(
+                        ClipboardItem(
+                            clipId = obj.optString("clip_id"),
+                            kind = obj.optString("kind", "text"),
+                            sourceName = obj.optString("source_device_name", "对端"),
+                            text = obj.optString("text"),
+                            filePath = obj.optString("file_path"),
+                            byteSize = obj.optLong("byte_size", 0L),
+                            time = ""
+                        )
+                    )
+                }
+                EVENT_TRANSFER_PROGRESS -> {
+                    val obj = JSONObject(jsonPayload)
+                    onTransferProgress(
+                        TransferItem(
+                            transferId = obj.optString("transfer_id"),
+                            direction = obj.optString("direction", "recv"),
+                            peerName = obj.optString("peer_name", "对端"),
+                            fileName = obj.optString("file_name", "image.png"),
+                            bytesTransferred = obj.optLong("bytes_transferred", 0L),
+                            totalBytes = obj.optLong("total_bytes", 0L),
+                            progress = obj.optInt("progress", 0),
+                            done = obj.optBoolean("done", false),
+                            ok = obj.optBoolean("ok", true),
+                            savedPath = obj.optString("saved_path"),
+                            error = obj.optString("error"),
+                            time = ""
+                        )
+                    )
                 }
             }
-            else -> onLog("info", "Event $eventType: $jsonPayload")
+        } catch (e: Exception) {
+            onLog("error", "Event $eventType parse error: ${e.message}")
         }
     }
 
     private fun parsePeers(json: String): List<PeerDevice> {
         val out = mutableListOf<PeerDevice>()
-        try {
-            val root = JSONObject(json)
-            val arr = root.optJSONArray("peers") ?: return out
-            for (i in 0 until arr.length()) {
-                val p = arr.getJSONObject(i)
-                out.add(
-                    PeerDevice(
-                        deviceId = p.optString("device_id"),
-                        deviceName = p.optString("device_name", "Unknown"),
-                        os = p.optString("os", "unknown"),
-                        ip = p.optString("ip", ""),
-                        port = p.optInt("port", 53317),
-                        fpShort = p.optString("fp_short", ""),
-                        paired = p.optBoolean("paired", false),
-                        batteryPct = p.optInt("battery_pct", -1),
-                        isCharging = p.optBoolean("is_charging", false),
-                        netRxBps = p.optLong("net_rx_bps", 0L),
-                        netTxBps = p.optLong("net_tx_bps", 0L),
-                        unreadNotifications = p.optInt("unread_notifications", -1)
-                    )
+        val root = JSONObject(json)
+        val arr = root.optJSONArray("peers") ?: return out
+        for (i in 0 until arr.length()) {
+            val p = arr.getJSONObject(i)
+            out.add(
+                PeerDevice(
+                    deviceId = p.optString("device_id"),
+                    deviceName = p.optString("device_name", "Unknown"),
+                    os = p.optString("os", "unknown"),
+                    ip = p.optString("ip", ""),
+                    port = p.optInt("port", 53317),
+                    fpShort = p.optString("fp_short", ""),
+                    paired = p.optBoolean("paired", false),
+                    connected = p.optBoolean("connected", false),
+                    batteryPct = p.optInt("battery_pct", -1),
+                    isCharging = p.optBoolean("is_charging", false),
+                    netRxBps = p.optLong("net_rx_bps", 0L),
+                    netTxBps = p.optLong("net_tx_bps", 0L),
+                    unreadNotifications = p.optInt("unread_notifications", -1)
                 )
-            }
-        } catch (e: Exception) {
-            onLog("error", "Failed to parse peers JSON: ${e.message}")
+            )
         }
         return out
     }
@@ -140,6 +276,14 @@ class LanHubBridge(
         netTxBps: Long,
         unreadNotifications: Int
     )
+    private external fun nativeUpdateLocalNotifications(ptr: Long, notificationsJson: String)
+    private external fun nativeStartPair(ptr: Long, peerId: String): Boolean
+    private external fun nativeSubmitPairPin(ptr: Long, sessionId: String, pin: String): Boolean
+    private external fun nativeCancelPair(ptr: Long, sessionId: String)
+    private external fun nativeUnpair(ptr: Long, peerId: String)
+    private external fun nativeSendClipboardText(ptr: Long, text: String): Boolean
+    private external fun nativeSendClipboardImage(ptr: Long, pngBytes: ByteArray): Boolean
+    private external fun nativeSendImageFile(ptr: Long, peerId: String, filePath: String, displayName: String): Boolean
     private external fun nativeGetDeviceId(ptr: Long): String
     private external fun nativeGetFingerprintShort(ptr: Long): String
 }

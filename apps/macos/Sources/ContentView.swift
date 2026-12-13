@@ -1,7 +1,9 @@
 import SwiftUI
+import AppKit
 
 enum SidebarTab: String, CaseIterable, Identifiable {
     case devices = "设备列表"
+    case notifications = "消息通知"
     case clipboard = "剪贴板"
     case images = "图片互传"
     case logs = "调试日志"
@@ -11,6 +13,7 @@ enum SidebarTab: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .devices: return "laptopcomputer.and.iphone"
+        case .notifications: return "bell.badge"
         case .clipboard: return "doc.on.clipboard"
         case .images: return "photo.on.rectangle.angled"
         case .logs: return "terminal"
@@ -21,6 +24,7 @@ enum SidebarTab: String, CaseIterable, Identifiable {
 struct ContentView: View {
     @ObservedObject var vm: LanHubViewModel
     @State private var selectedTab: SidebarTab = .devices
+    @State private var pinInputText: String = ""
 
     var body: some View {
         NavigationSplitView {
@@ -33,11 +37,93 @@ struct ContentView: View {
         } detail: {
             VStack(spacing: 0) {
                 localStatusHeader
+                if !vm.statusBanner.isEmpty {
+                    HStack {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.blue)
+                        Text(vm.statusBanner)
+                            .font(.callout)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .background(Color.blue.opacity(0.1))
+                }
                 Divider()
                 detailBody
             }
         }
-        .frame(minWidth: 760, minHeight: 500)
+        .frame(minWidth: 820, minHeight: 540)
+        .sheet(item: $vm.pinDisplayState) { state in
+            VStack(spacing: 16) {
+                Text("配对请求")
+                    .font(.title2.bold())
+                Text("设备「\(state.peer_name)」请求与本机配对，请在对端输入以下 6 位配对码：")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                Text(formatPin(state.pin))
+                    .font(.system(size: 42, weight: .bold, design: .monospaced))
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 24)
+                    .background(Color.accentColor.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                Text("有效期 60 秒 · 配对成功后将自动建立端到端加密通道")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("取消配对") {
+                    vm.cancelPair(sessionId: state.session_id)
+                }
+            }
+            .padding(28)
+            .frame(width: 400)
+        }
+        .sheet(item: $vm.pinInputState) { state in
+            VStack(spacing: 16) {
+                Text("输入 6 位配对码")
+                    .font(.title2.bold())
+                Text("请输入「\(state.peer_name)」屏幕上显示的 6 位数字配对码：")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                TextField("6 位数字 PIN", text: $pinInputText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 24, weight: .semibold, design: .monospaced))
+                    .multilineTextAlignment(.center)
+                    .frame(width: 200)
+                    .onSubmit {
+                        submitCurrentPin(sessionId: state.session_id)
+                    }
+                if !vm.pairErrorMessage.isEmpty {
+                    Text(vm.pairErrorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                HStack(spacing: 12) {
+                    Button("取消") {
+                        pinInputText = ""
+                        vm.cancelPair(sessionId: state.session_id)
+                    }
+                    Button("确认配对") {
+                        submitCurrentPin(sessionId: state.session_id)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(pinInputText.filter(\.isNumber).count != 6)
+                }
+            }
+            .padding(28)
+            .frame(width: 400)
+            .onAppear { pinInputText = "" }
+        }
+    }
+
+    private func submitCurrentPin(sessionId: String) {
+        let cleaned = pinInputText.filter(\.isNumber)
+        guard cleaned.count == 6 else { return }
+        vm.submitPin(sessionId: sessionId, pin: cleaned)
+    }
+
+    private func formatPin(_ pin: String) -> String {
+        guard pin.count == 6 else { return pin }
+        return "\(pin.prefix(3)) \(pin.suffix(3))"
     }
 
     private var localStatusHeader: some View {
@@ -95,10 +181,12 @@ struct ContentView: View {
         switch selectedTab {
         case .devices:
             devicesView
+        case .notifications:
+            notificationsView
         case .clipboard:
             clipboardView
         case .images:
-            imagesPlaceholderView
+            imagesView
         case .logs:
             logsView
         }
@@ -124,9 +212,14 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 14)], spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 14)], spacing: 14) {
                         ForEach(vm.peers) { peer in
-                            PeerCardView(peer: peer)
+                            PeerCardView(
+                                peer: peer,
+                                onPair: { vm.startPair(peerId: peer.device_id) },
+                                onUnpair: { vm.unpair(peerId: peer.device_id) },
+                                onSendImage: { vm.pickAndSendImages(toPeerId: peer.device_id) }
+                            )
                         }
                     }
                     .padding(16)
@@ -135,37 +228,248 @@ struct ContentView: View {
         }
     }
 
-    private var clipboardView: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("本机剪贴板预览（M3 接入跨端实时同步）")
-                .font(.headline)
-            Text(vm.localClipboardPreview)
-                .font(.body)
-                .monospaced()
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.secondary.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            Button("刷新本机剪贴板") {
-                vm.refreshLocalClipboard()
+    private var notificationsView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("已配对设备的实时消息通知")
+                    .font(.headline)
+                Spacer()
+                Text("需在 Android 端开启「通知数读取」权限")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            Spacer()
+            .padding([.horizontal, .top], 16)
+
+            if vm.remoteNotifications.isEmpty || vm.remoteNotifications.values.allSatisfy(\.isEmpty) {
+                VStack(spacing: 10) {
+                    Image(systemName: "bell.slash")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.secondary)
+                    Text("暂无来自其他设备的活跃通知")
+                        .font(.headline)
+                    Text("配对成功且 Android 端授予通知权限后，手机上的通知摘要会实时同步到这里")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach(Array(vm.remoteNotifications.keys.sorted()), id: \.self) { peerName in
+                        let items = vm.remoteNotifications[peerName] ?? []
+                        if !items.isEmpty {
+                            Section(header: Text("\(peerName) (\(items.count))")) {
+                                ForEach(items) { item in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(item.app)
+                                                .font(.caption.bold())
+                                                .foregroundStyle(.tint)
+                                            Spacer()
+                                            Text(item.time)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if !item.title.isEmpty {
+                                            Text(item.title)
+                                                .font(.subheadline.bold())
+                                        }
+                                        if !item.text.isEmpty {
+                                            Text(item.text)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(3)
+                                        }
+                                    }
+                                    .padding(.vertical, 4)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        .padding(16)
     }
 
-    private var imagesPlaceholderView: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "photo.stack")
-                .font(.system(size: 38))
-                .foregroundStyle(.secondary)
-            Text("局域网原图互传")
-                .font(.headline)
-            Text("将在 M4 里程碑通过 mTLS HTTP 流式通道启用")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+    private var clipboardView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 16) {
+                Toggle("自动推送本机剪贴板变化", isOn: $vm.autoSyncClipboard)
+                Toggle("收到后自动写入本机", isOn: $vm.autoApplyIncomingClipboard)
+                Spacer()
+                Button {
+                    vm.pushCurrentClipboardNow()
+                } label: {
+                    Label("立即同步本机剪贴板", systemImage: "arrow.up.doc")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(vm.connectedPairedPeers.isEmpty)
+            }
+            .padding([.horizontal, .top], 16)
+
+            Divider()
+
+            if vm.clipboardHistory.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.secondary)
+                    Text("剪贴板同步记录为空")
+                        .font(.headline)
+                    Text("与设备配对后，复制文字或截图会自动通过加密通道同步到对端")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(vm.clipboardHistory) { item in
+                            HStack(alignment: .top, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(item.sourceName)
+                                            .font(.caption.bold())
+                                            .foregroundStyle(.tint)
+                                        Text(item.timestamp)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Text(item.kind == "image" ? "图片" : "文本")
+                                            .font(.caption2)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.secondary.opacity(0.15))
+                                            .clipShape(Capsule())
+                                    }
+                                    if item.kind == "text" {
+                                        Text(item.text)
+                                            .font(.body)
+                                            .textSelection(.enabled)
+                                            .lineLimit(5)
+                                    } else if let nsImg = NSImage(contentsOfFile: item.filePath) {
+                                        Image(nsImage: nsImg)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .frame(maxHeight: 160)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    }
+                                }
+                                Spacer()
+                                Button("写入剪贴板") {
+                                    vm.applyClipboardItemToLocal(item)
+                                }
+                                .controlSize(.small)
+                            }
+                            .padding(12)
+                            .background(Color.secondary.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                    .padding(16)
+                }
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var imagesView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("局域网加密原图互传")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    vm.pickAndSendImages()
+                } label: {
+                    Label("选择图片发送给所有已配对设备", systemImage: "paperplane.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(vm.connectedPairedPeers.isEmpty)
+            }
+            .padding([.horizontal, .top], 16)
+
+            Divider()
+
+            if vm.transfers.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "photo.stack")
+                        .font(.system(size: 38))
+                        .foregroundStyle(.secondary)
+                    Text("暂无图片传输记录")
+                        .font(.headline)
+                    Text("点击右上角选择图片，或在 Android 端选择原图发送，将通过局域网加密流直传")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(vm.transfers) { tr in
+                            HStack(spacing: 14) {
+                                if tr.done && tr.ok, let img = NSImage(contentsOfFile: tr.savedPath) {
+                                    Image(nsImage: img)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 68, height: 68)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.secondary.opacity(0.15))
+                                        .frame(width: 68, height: 68)
+                                        .overlay(
+                                            Image(systemName: tr.direction == "send" ? "arrow.up.circle" : "arrow.down.circle")
+                                                .font(.title2)
+                                        )
+                                }
+
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack {
+                                        Text(tr.fileName)
+                                            .font(.headline)
+                                            .lineLimit(1)
+                                        Text(tr.direction == "send" ? "→ \(tr.peerName)" : "← \(tr.peerName)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text(tr.timestamp)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    if !tr.done {
+                                        ProgressView(value: Double(tr.progress), total: 100.0)
+                                    } else if !tr.ok {
+                                        Text("失败：\(tr.error)")
+                                            .font(.caption)
+                                            .foregroundStyle(.red)
+                                    } else {
+                                        Text("已完成 · \(tr.totalBytes / 1024) KB · SHA-256 校验通过")
+                                            .font(.caption)
+                                            .foregroundStyle(.green)
+                                    }
+
+                                    if tr.done && tr.ok && !tr.savedPath.isEmpty {
+                                        HStack(spacing: 8) {
+                                            Button("在 Finder 中显示") {
+                                                vm.revealInFinder(path: tr.savedPath)
+                                            }
+                                            .controlSize(.small)
+                                            Button("复制图片") {
+                                                vm.copyImageFileToPasteboard(path: tr.savedPath)
+                                            }
+                                            .controlSize(.small)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(12)
+                            .background(Color.secondary.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        }
     }
 
     private var logsView: some View {
@@ -198,6 +502,9 @@ struct ContentView: View {
 
 private struct PeerCardView: View {
     let peer: PeerDevice
+    let onPair: () -> Void
+    let onUnpair: () -> Void
+    let onSendImage: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -214,25 +521,25 @@ private struct PeerCardView: View {
                         .monospaced()
                 }
                 Spacer()
-                Text(peer.paired ? "已配对" : "未配对")
+                Text(statusBadgeText)
                     .font(.caption2)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(peer.paired ? Color.green.opacity(0.18) : Color.orange.opacity(0.18))
-                    .foregroundStyle(peer.paired ? .green : .orange)
+                    .background(statusBadgeColor.opacity(0.18))
+                    .foregroundStyle(statusBadgeColor)
                     .clipShape(Capsule())
             }
 
             Divider()
 
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 Label(
-                    peer.battery_pct >= 0 ? "\(peer.battery_pct)%" : "--",
-                    systemImage: "battery.75"
+                    peer.battery_pct >= 0 ? "\(peer.battery_pct)%\(peer.is_charging ? " ⚡" : "")" : "--",
+                    systemImage: peer.is_charging ? "battery.100.bolt" : "battery.75"
                 )
                 Label(
-                    "↓\(formatBytesPerSecond(peer.net_rx_bps))",
-                    systemImage: "arrow.down.circle"
+                    "↓\(formatBytesPerSecond(peer.net_rx_bps)) ↑\(formatBytesPerSecond(peer.net_tx_bps))",
+                    systemImage: "arrow.up.arrow.down.circle"
                 )
                 Label(
                     peer.unread_notifications >= 0 ? "\(peer.unread_notifications)" : "--",
@@ -240,7 +547,8 @@ private struct PeerCardView: View {
                 )
             }
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .foregroundStyle(peer.paired && peer.connected ? .primary : .secondary)
 
             HStack {
                 Text("FP: \(peer.fp_short)")
@@ -248,14 +556,34 @@ private struct PeerCardView: View {
                     .monospaced()
                     .foregroundStyle(.tertiary)
                 Spacer()
-                Button("6位PIN配对 (M2)") {}
-                    .disabled(true)
-                    .controlSize(.small)
+                if peer.paired {
+                    Button("发图") { onSendImage() }
+                        .controlSize(.small)
+                        .disabled(!peer.connected)
+                    Button("取消配对", role: .destructive) { onUnpair() }
+                        .controlSize(.small)
+                } else {
+                    Button("6位PIN配对") { onPair() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
             }
         }
         .padding(14)
         .background(Color.secondary.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var statusBadgeText: String {
+        if peer.paired && peer.connected { return "已加密连接" }
+        if peer.paired { return "已配对 · 重连中" }
+        return "未配对"
+    }
+
+    private var statusBadgeColor: Color {
+        if peer.paired && peer.connected { return .green }
+        if peer.paired { return .blue }
+        return .orange
     }
 
     private func iconForOS(_ os: String) -> String {

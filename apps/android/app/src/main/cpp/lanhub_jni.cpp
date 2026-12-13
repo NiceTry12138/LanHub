@@ -2,7 +2,6 @@
 #include <android/log.h>
 #include "lanhub/lanhub.h"
 
-#include <atomic>
 #include <mutex>
 #include <string>
 
@@ -63,13 +62,9 @@ void on_core_event(LanhubEventType event_type, const char* json_payload, void* u
 }
 
 std::string jstring_to_std(JNIEnv* env, jstring jstr) {
-    if (jstr == nullptr) {
-        return {};
-    }
+    if (jstr == nullptr) return {};
     const char* utf = env->GetStringUTFChars(jstr, nullptr);
-    if (utf == nullptr) {
-        return {};
-    }
+    if (utf == nullptr) return {};
     std::string out(utf);
     env->ReleaseStringUTFChars(jstr, utf);
     return out;
@@ -126,9 +121,7 @@ Java_com_lanhub_app_LanHubBridge_nativeCreate(
 JNIEXPORT jboolean JNICALL
 Java_com_lanhub_app_LanHubBridge_nativeStart(JNIEnv*, jobject, jlong ptr) {
     auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
-    if (ctx == nullptr || ctx->handle == nullptr) {
-        return JNI_FALSE;
-    }
+    if (ctx == nullptr || ctx->handle == nullptr) return JNI_FALSE;
     return lanhub_start(ctx->handle) == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -143,9 +136,7 @@ Java_com_lanhub_app_LanHubBridge_nativeStop(JNIEnv*, jobject, jlong ptr) {
 JNIEXPORT void JNICALL
 Java_com_lanhub_app_LanHubBridge_nativeDestroy(JNIEnv* env, jobject, jlong ptr) {
     auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
-    if (ctx == nullptr) {
-        return;
-    }
+    if (ctx == nullptr) return;
     if (ctx->handle != nullptr) {
         lanhub_set_event_callback(ctx->handle, nullptr, nullptr);
         lanhub_stop(ctx->handle);
@@ -183,9 +174,7 @@ Java_com_lanhub_app_LanHubBridge_nativeUpdateLocalStatus(
     jint unreadNotifications
 ) {
     auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
-    if (ctx == nullptr || ctx->handle == nullptr) {
-        return;
-    }
+    if (ctx == nullptr || ctx->handle == nullptr) return;
     LanhubLocalStatus status{};
     status.battery_pct = batteryPct;
     status.is_charging = isCharging == JNI_TRUE ? 1 : 0;
@@ -195,21 +184,108 @@ Java_com_lanhub_app_LanHubBridge_nativeUpdateLocalStatus(
     lanhub_update_local_status(ctx->handle, &status);
 }
 
+JNIEXPORT void JNICALL
+Java_com_lanhub_app_LanHubBridge_nativeUpdateLocalNotifications(
+    JNIEnv* env,
+    jobject,
+    jlong ptr,
+    jstring notificationsJson
+) {
+    auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
+    if (ctx == nullptr || ctx->handle == nullptr) return;
+    std::string json = jstring_to_std(env, notificationsJson);
+    lanhub_update_local_notifications(ctx->handle, json.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_lanhub_app_LanHubBridge_nativeStartPair(JNIEnv* env, jobject, jlong ptr, jstring peerId) {
+    auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
+    if (ctx == nullptr || ctx->handle == nullptr) return JNI_FALSE;
+    std::string id = jstring_to_std(env, peerId);
+    return lanhub_start_pair(ctx->handle, id.c_str()) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_lanhub_app_LanHubBridge_nativeSubmitPairPin(JNIEnv* env, jobject, jlong ptr, jstring sessionId, jstring pin) {
+    auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
+    if (ctx == nullptr || ctx->handle == nullptr) return JNI_FALSE;
+    std::string sid = jstring_to_std(env, sessionId);
+    std::string p = jstring_to_std(env, pin);
+    return lanhub_submit_pair_pin(ctx->handle, sid.c_str(), p.c_str()) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_lanhub_app_LanHubBridge_nativeCancelPair(JNIEnv* env, jobject, jlong ptr, jstring sessionId) {
+    auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
+    if (ctx == nullptr || ctx->handle == nullptr) return;
+    std::string sid = jstring_to_std(env, sessionId);
+    lanhub_cancel_pair(ctx->handle, sid.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_lanhub_app_LanHubBridge_nativeUnpair(JNIEnv* env, jobject, jlong ptr, jstring peerId) {
+    auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
+    if (ctx == nullptr || ctx->handle == nullptr) return;
+    std::string id = jstring_to_std(env, peerId);
+    lanhub_unpair(ctx->handle, id.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_lanhub_app_LanHubBridge_nativeSendClipboardText(JNIEnv* env, jobject, jlong ptr, jstring text) {
+    auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
+    if (ctx == nullptr || ctx->handle == nullptr) return JNI_FALSE;
+    std::string t = jstring_to_std(env, text);
+    return lanhub_send_clipboard_text(ctx->handle, t.c_str()) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_lanhub_app_LanHubBridge_nativeSendClipboardImage(JNIEnv* env, jobject, jlong ptr, jbyteArray pngBytes) {
+    auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
+    if (ctx == nullptr || ctx->handle == nullptr || pngBytes == nullptr) return JNI_FALSE;
+    jsize len = env->GetArrayLength(pngBytes);
+    if (len <= 0) return JNI_FALSE;
+    jbyte* elems = env->GetByteArrayElements(pngBytes, nullptr);
+    if (elems == nullptr) return JNI_FALSE;
+    int32_t rc = lanhub_send_clipboard_image(ctx->handle, reinterpret_cast<const uint8_t*>(elems), static_cast<size_t>(len));
+    env->ReleaseByteArrayElements(pngBytes, elems, JNI_ABORT);
+    return rc == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_lanhub_app_LanHubBridge_nativeSendImageFile(
+    JNIEnv* env,
+    jobject,
+    jlong ptr,
+    jstring peerId,
+    jstring filePath,
+    jstring displayName
+) {
+    auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
+    if (ctx == nullptr || ctx->handle == nullptr) return JNI_FALSE;
+    std::string pid = jstring_to_std(env, peerId);
+    std::string path = jstring_to_std(env, filePath);
+    std::string name = jstring_to_std(env, displayName);
+    return lanhub_send_image_file(
+               ctx->handle,
+               pid.empty() ? nullptr : pid.c_str(),
+               path.c_str(),
+               name.c_str()
+           ) == 0
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_lanhub_app_LanHubBridge_nativeGetDeviceId(JNIEnv* env, jobject, jlong ptr) {
     auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
-    if (ctx == nullptr || ctx->handle == nullptr) {
-        return env->NewStringUTF("");
-    }
+    if (ctx == nullptr || ctx->handle == nullptr) return env->NewStringUTF("");
     return env->NewStringUTF(lanhub_get_device_id(ctx->handle));
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_lanhub_app_LanHubBridge_nativeGetFingerprintShort(JNIEnv* env, jobject, jlong ptr) {
     auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
-    if (ctx == nullptr || ctx->handle == nullptr) {
-        return env->NewStringUTF("");
-    }
+    if (ctx == nullptr || ctx->handle == nullptr) return env->NewStringUTF("");
     return env->NewStringUTF(lanhub_get_fingerprint_short(ctx->handle));
 }
 

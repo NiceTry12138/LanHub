@@ -1,6 +1,7 @@
 #ifndef LANHUB_LANHUB_H
 #define LANHUB_LANHUB_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -24,15 +25,17 @@ typedef enum LanhubEventType {
     LANHUB_EVENT_PAIR_PIN_DISPLAY = 3,
     LANHUB_EVENT_PAIR_RESULT = 4,
     LANHUB_EVENT_CLIPBOARD_RECEIVED = 5,
-    LANHUB_EVENT_TRANSFER_PROGRESS = 6
+    LANHUB_EVENT_TRANSFER_PROGRESS = 6,
+    LANHUB_EVENT_PAIR_INPUT_REQUIRED = 7,
+    LANHUB_EVENT_NOTIFICATIONS_RECEIVED = 8
 } LanhubEventType;
 
 typedef struct LanhubConfig {
     const char* device_id;      /* Optional; NULL or empty to auto-generate & persist */
     const char* device_name;    /* Display name, e.g. "MacBook Pro" */
     LanhubOsType os_type;       /* Local OS identifier */
-    const char* data_dir;       /* Writable directory for identity & trusted peers */
-    uint16_t service_port;      /* HTTPS/WSS port (0 -> default 53317) */
+    const char* data_dir;       /* Writable directory for identity, trusted peers & received files */
+    uint16_t service_port;      /* Encrypted TCP port (0 -> default 53317) */
     uint16_t discovery_port;    /* UDP discovery port (0 -> default 53318) */
 } LanhubConfig;
 
@@ -66,10 +69,34 @@ void lanhub_set_event_callback(
 /* Discovery & Status */
 void lanhub_trigger_scan(LanhubHandle* handle);
 void lanhub_update_local_status(LanhubHandle* handle, const LanhubLocalStatus* status);
+void lanhub_update_local_notifications(LanhubHandle* handle, const char* notifications_json);
+
+/* 6-digit PIN Pairing & Trust */
+int32_t lanhub_start_pair(LanhubHandle* handle, const char* peer_device_id);
+int32_t lanhub_submit_pair_pin(LanhubHandle* handle, const char* session_id, const char* pin);
+int32_t lanhub_cancel_pair(LanhubHandle* handle, const char* session_id);
+int32_t lanhub_unpair(LanhubHandle* handle, const char* peer_device_id);
+
+/* Clipboard Sharing (Text & PNG Image) */
+int32_t lanhub_send_clipboard_text(LanhubHandle* handle, const char* text);
+int32_t lanhub_send_clipboard_image(
+    LanhubHandle* handle,
+    const uint8_t* png_bytes,
+    size_t png_len
+);
+
+/* Original Image File Transfer (peer_device_id == NULL/empty broadcasts to all paired peers) */
+int32_t lanhub_send_image_file(
+    LanhubHandle* handle,
+    const char* peer_device_id,
+    const char* file_path,
+    const char* display_name
+);
 
 /* Inspection */
 const char* lanhub_get_device_id(const LanhubHandle* handle);
 const char* lanhub_get_fingerprint_short(const LanhubHandle* handle);
+uint16_t lanhub_get_service_port(const LanhubHandle* handle);
 char* lanhub_get_peers_json(LanhubHandle* handle);
 void lanhub_free_string(char* str);
 

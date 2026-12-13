@@ -29,9 +29,7 @@ void lanhub_destroy(LanhubHandle* handle) {
 }
 
 int32_t lanhub_start(LanhubHandle* handle) {
-    if (handle == nullptr) {
-        return -1;
-    }
+    if (handle == nullptr) return -1;
     return handle->engine.start() ? 0 : -1;
 }
 
@@ -63,29 +61,82 @@ void lanhub_update_local_status(LanhubHandle* handle, const LanhubLocalStatus* s
     }
 }
 
-const char* lanhub_get_device_id(const LanhubHandle* handle) {
-    if (handle == nullptr) {
-        return "";
+void lanhub_update_local_notifications(LanhubHandle* handle, const char* notifications_json) {
+    if (handle != nullptr) {
+        handle->engine.update_local_notifications(notifications_json ? notifications_json : "[]");
     }
+}
+
+int32_t lanhub_start_pair(LanhubHandle* handle, const char* peer_device_id) {
+    if (handle == nullptr || peer_device_id == nullptr) return -1;
+    return handle->engine.start_pair(peer_device_id) ? 0 : -1;
+}
+
+int32_t lanhub_submit_pair_pin(LanhubHandle* handle, const char* session_id, const char* pin) {
+    if (handle == nullptr || session_id == nullptr || pin == nullptr) return -1;
+    return handle->engine.submit_pair_pin(session_id, pin) ? 0 : -1;
+}
+
+int32_t lanhub_cancel_pair(LanhubHandle* handle, const char* session_id) {
+    if (handle == nullptr || session_id == nullptr) return -1;
+    return handle->engine.cancel_pair(session_id) ? 0 : -1;
+}
+
+int32_t lanhub_unpair(LanhubHandle* handle, const char* peer_device_id) {
+    if (handle == nullptr || peer_device_id == nullptr) return -1;
+    return handle->engine.unpair(peer_device_id) ? 0 : -1;
+}
+
+int32_t lanhub_send_clipboard_text(LanhubHandle* handle, const char* text) {
+    if (handle == nullptr || text == nullptr) return -1;
+    return handle->engine.send_clipboard_text(text) ? 0 : -1;
+}
+
+int32_t lanhub_send_clipboard_image(
+    LanhubHandle* handle,
+    const uint8_t* png_bytes,
+    size_t png_len
+) {
+    if (handle == nullptr || png_bytes == nullptr || png_len == 0) return -1;
+    return handle->engine.send_clipboard_image(png_bytes, png_len) ? 0 : -1;
+}
+
+int32_t lanhub_send_image_file(
+    LanhubHandle* handle,
+    const char* peer_device_id,
+    const char* file_path,
+    const char* display_name
+) {
+    if (handle == nullptr || file_path == nullptr) return -1;
+    return handle->engine.send_image_file(
+               peer_device_id ? peer_device_id : "",
+               file_path,
+               display_name ? display_name : ""
+           )
+               ? 0
+               : -1;
+}
+
+const char* lanhub_get_device_id(const LanhubHandle* handle) {
+    if (handle == nullptr) return "";
     return handle->engine.device_id().c_str();
 }
 
 const char* lanhub_get_fingerprint_short(const LanhubHandle* handle) {
-    if (handle == nullptr) {
-        return "";
-    }
+    if (handle == nullptr) return "";
     return handle->engine.fp_short().c_str();
 }
 
+uint16_t lanhub_get_service_port(const LanhubHandle* handle) {
+    if (handle == nullptr) return 0;
+    return handle->engine.service_port();
+}
+
 char* lanhub_get_peers_json(LanhubHandle* handle) {
-    if (handle == nullptr) {
-        return nullptr;
-    }
+    if (handle == nullptr) return nullptr;
     std::string json = handle->engine.get_peers_json();
     char* copy = static_cast<char*>(std::malloc(json.size() + 1));
-    if (copy == nullptr) {
-        return nullptr;
-    }
+    if (copy == nullptr) return nullptr;
     std::memcpy(copy, json.data(), json.size() + 1);
     return copy;
 }
