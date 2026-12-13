@@ -336,6 +336,9 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Install Linux GL dependency for HarmonyOS tools
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev
+
       - name: Setup HarmonyOS Command Line Tools
         uses: ErBWs/setup-ohos@v2
         with:
@@ -347,6 +350,7 @@ jobs:
           VERSION_CODE: ${{ needs.prepare-release.outputs.version_code }}
           RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
+          set -o pipefail
           python3 -c '
           import json, os
           p = "apps/harmonyos/AppScope/app.json5"
@@ -356,8 +360,13 @@ jobs:
           json.dump(d, open(p, "w"), indent=2)
           '
           cd apps/harmonyos
-          ohpm install --all
-          hvigorw --mode module -p module=entry@default -p product=default assembleHap --no-daemon --accept-license || hvigorw --mode module -p module=entry@default -p product=default assembleHap --no-daemon
+          if ! (ohpm install --all && hvigorw --mode module -p module=entry@default -p product=default assembleHap --no-daemon) > /tmp/ohos_build.log 2>&1; then
+            cat /tmp/ohos_build.log
+            ERR_SUMMARY=$(tail -n 25 /tmp/ohos_build.log | tr '\n' ' ' | cut -c1-1200)
+            echo "::error::HarmonyOS build failed: $ERR_SUMMARY"
+            exit 1
+          fi
+          cat /tmp/ohos_build.log
           HAP_SRC=$(find entry/build -name "*.hap" | head -n 1)
           echo "Built HAP: $HAP_SRC"
           cp "$HAP_SRC" "../../LanHub-HarmonyOS-unsigned-${RELEASE_TAG}.hap"

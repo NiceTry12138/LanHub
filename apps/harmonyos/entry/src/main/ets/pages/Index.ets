@@ -1,6 +1,5 @@
 import lanhub from 'liblanhub_napi.so';
-import { batteryInfo, deviceInfo } from '@kit.BasicServicesKit';
-import { pasteboard } from '@kit.BasicServicesKit';
+import { batteryInfo, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
@@ -19,6 +18,46 @@ interface PeerItem {
   net_rx_bps: number;
   net_tx_bps: number;
   unread_notifications: number;
+}
+
+interface PeersEnvelope {
+  peers?: PeerItem[];
+}
+
+interface LogPayload {
+  level?: string;
+  message?: string;
+}
+
+interface PairPinPayload {
+  peer_name?: string;
+  session_id?: string;
+  pin?: string;
+}
+
+interface PairResultPayload {
+  success?: boolean;
+  fatal?: boolean;
+  error?: string;
+}
+
+interface ClipPayload {
+  clip_id?: string;
+  kind?: string;
+  source_device_name?: string;
+  text?: string;
+  file_path?: string;
+}
+
+interface TransferPayload {
+  transfer_id?: string;
+  direction?: string;
+  peer_name?: string;
+  file_name?: string;
+  progress?: number;
+  done?: boolean;
+  ok?: boolean;
+  saved_path?: string;
 }
 
 interface ClipRecord {
@@ -64,8 +103,8 @@ struct Index {
 
   aboutToAppear(): void {
     const ctx = getContext(this) as common.UIAbilityContext;
-    const dataDir = ctx.filesDir;
-    const devName = deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS';
+    const dataDir: string = ctx.filesDir;
+    const devName: string = deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS';
 
     lanhub.init(devName, dataDir, (eventType: number, json: string) => {
       this.handleCoreEvent(eventType, json);
@@ -93,67 +132,74 @@ struct Index {
         batteryInfo.chargingStatus === batteryInfo.BatteryChargeState.FULL;
       lanhub.updateStatus(this.batteryPct, this.isCharging, 0, 0);
     } catch {
-      // ignore on simulator
+      // ignore when battery API unavailable
     }
   }
 
   private handleCoreEvent(eventType: number, json: string): void {
     try {
-      const obj: Record<string, Object> = JSON.parse(json);
       if (eventType === 1) {
-        const list = obj['peers'] as PeerItem[];
-        this.peers = list ?? [];
+        const env = JSON.parse(json) as PeersEnvelope;
+        this.peers = env.peers ?? [];
       } else if (eventType === 2) {
-        const msg = `[${String(obj['level'] ?? 'INFO')}] ${String(obj['message'] ?? '')}`;
-        this.logs = [msg, ...this.logs.slice(0, 199)];
+        const lp = JSON.parse(json) as LogPayload;
+        const msg: string = `[${lp.level ?? 'INFO'}] ${lp.message ?? ''}`;
+        const nextLogs: string[] = [msg].concat(this.logs.slice(0, 199));
+        this.logs = nextLogs;
       } else if (eventType === 3) {
-        this.pinDisplayPeer = String(obj['peer_name'] ?? '设备');
-        this.pinDisplaySid = String(obj['session_id'] ?? '');
-        this.pinDisplayText = String(obj['pin'] ?? '');
+        const pp = JSON.parse(json) as PairPinPayload;
+        this.pinDisplayPeer = pp.peer_name ?? '设备';
+        this.pinDisplaySid = pp.session_id ?? '';
+        this.pinDisplayText = pp.pin ?? '';
       } else if (eventType === 7) {
-        this.pinInputPeer = String(obj['peer_name'] ?? '设备');
-        this.pinInputSid = String(obj['session_id'] ?? '');
+        const pi = JSON.parse(json) as PairPinPayload;
+        this.pinInputPeer = pi.peer_name ?? '设备';
+        this.pinInputSid = pi.session_id ?? '';
         this.pinInputValue = '';
         this.pinError = '';
       } else if (eventType === 4) {
-        const ok = Boolean(obj['success']);
-        if (ok || Boolean(obj['fatal'] ?? true)) {
+        const pr = JSON.parse(json) as PairResultPayload;
+        const ok: boolean = pr.success === true;
+        const fatal: boolean = pr.fatal !== false;
+        if (ok || fatal) {
           this.pinDisplaySid = '';
           this.pinInputSid = '';
           this.pinError = '';
         } else {
-          this.pinError = String(obj['error'] ?? '配对码错误');
+          this.pinError = pr.error ?? '配对码错误';
         }
       } else if (eventType === 5) {
+        const cp = JSON.parse(json) as ClipPayload;
         const rec: ClipRecord = {
-          id: String(obj['clip_id'] ?? Date.now()),
-          kind: String(obj['kind'] ?? 'text'),
-          source: String(obj['source_device_name'] ?? '对端'),
-          text: String(obj['text'] ?? ''),
-          filePath: String(obj['file_path'] ?? '')
+          id: cp.clip_id ?? String(Date.now()),
+          kind: cp.kind ?? 'text',
+          source: cp.source_device_name ?? '对端',
+          text: cp.text ?? '',
+          filePath: cp.file_path ?? ''
         };
-        this.clips = [rec, ...this.clips.slice(0, 29)];
+        this.clips = [rec].concat(this.clips.slice(0, 29));
         if (rec.kind === 'text' && rec.text.length > 0) {
           this.writePasteboardText(rec.text);
         }
       } else if (eventType === 6) {
+        const tp = JSON.parse(json) as TransferPayload;
         const rec: TransferRecord = {
-          id: String(obj['transfer_id'] ?? ''),
-          direction: String(obj['direction'] ?? 'recv'),
-          peerName: String(obj['peer_name'] ?? '对端'),
-          fileName: String(obj['file_name'] ?? ''),
-          progress: Number(obj['progress'] ?? 0),
-          done: Boolean(obj['done']),
-          ok: Boolean(obj['ok']),
-          savedPath: String(obj['saved_path'] ?? '')
+          id: tp.transfer_id ?? '',
+          direction: tp.direction ?? 'recv',
+          peerName: tp.peer_name ?? '对端',
+          fileName: tp.file_name ?? '',
+          progress: tp.progress ?? 0,
+          done: tp.done === true,
+          ok: tp.ok === true,
+          savedPath: tp.saved_path ?? ''
         };
-        const idx = this.transfers.findIndex(t => t.id === rec.id);
+        const idx: number = this.transfers.findIndex((t: TransferRecord) => t.id === rec.id);
         if (idx >= 0) {
-          const next = [...this.transfers];
+          const next: TransferRecord[] = this.transfers.slice();
           next[idx] = rec;
           this.transfers = next;
         } else {
-          this.transfers = [rec, ...this.transfers];
+          this.transfers = [rec].concat(this.transfers);
         }
       }
     } catch {
@@ -172,11 +218,18 @@ struct Index {
 
   private pushClipboardNow(): void {
     try {
-      pasteboard.getSystemPasteboard().getData().then((data) => {
-        const text = data.getPrimaryText();
+      pasteboard.getSystemPasteboard().getData().then((data: pasteboard.PasteData) => {
+        const text: string = data.getPrimaryText();
         if (text && text.length > 0) {
           lanhub.sendClipboardText(text);
-          this.clips = [{ id: String(Date.now()), kind: 'text', source: '本机', text, filePath: '' }, ...this.clips];
+          const rec: ClipRecord = {
+            id: String(Date.now()),
+            kind: 'text',
+            source: '本机',
+            text: text,
+            filePath: ''
+          };
+          this.clips = [rec].concat(this.clips);
         }
       });
     } catch {
@@ -190,12 +243,12 @@ struct Index {
     opts.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
     opts.maxSelectNumber = 9;
     const ctx = getContext(this) as common.UIAbilityContext;
-    picker.select(opts).then((res) => {
+    picker.select(opts).then((res: photoAccessHelper.PhotoSelectResult) => {
       for (const uri of res.photoUris) {
         try {
           const src = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-          const name = `hm_${Date.now()}.jpg`;
-          const dstPath = `${ctx.cacheDir}/${name}`;
+          const name: string = `hm_${Date.now()}.jpg`;
+          const dstPath: string = `${ctx.cacheDir}/${name}`;
           fileIo.copyFileSync(src.fd, dstPath);
           fileIo.closeSync(src);
           lanhub.sendImageFile(peerId, dstPath, name);
@@ -215,7 +268,9 @@ struct Index {
             .fontSize(12).fontColor('#666666')
         }.alignItems(HorizontalAlign.Start)
         Blank()
-        Button('扫描').height(32).onClick(() => lanhub.triggerScan())
+        Button('扫描').height(32).onClick(() => {
+          lanhub.triggerScan();
+        })
       }.width('100%').padding(12)
 
       if (this.pinDisplaySid.length > 0) {
@@ -270,10 +325,16 @@ struct Index {
                   Row({ space: 8 }) {
                     Blank()
                     if (p.paired) {
-                      Button('发图').height(30).onClick(() => this.pickAndSendImages(p.device_id))
-                      Button('取消配对').height(30).onClick(() => lanhub.unpair(p.device_id))
+                      Button('发图').height(30).onClick(() => {
+                        this.pickAndSendImages(p.device_id);
+                      })
+                      Button('取消配对').height(30).onClick(() => {
+                        lanhub.unpair(p.device_id);
+                      })
                     } else {
-                      Button('6位PIN配对').height(30).onClick(() => lanhub.startPair(p.device_id))
+                      Button('6位PIN配对').height(30).onClick(() => {
+                        lanhub.startPair(p.device_id);
+                      })
                     }
                   }.width('100%')
                 }.width('100%').padding(12).backgroundColor('#F3F4F6').borderRadius(10)
@@ -284,7 +345,9 @@ struct Index {
 
         TabContent() {
           Column({ space: 8 }) {
-            Button('推送本机剪贴板').onClick(() => this.pushClipboardNow())
+            Button('推送本机剪贴板').onClick(() => {
+              this.pushClipboardNow();
+            })
             List({ space: 8 }) {
               ForEach(this.clips, (c: ClipRecord) => {
                 ListItem() {
@@ -300,7 +363,9 @@ struct Index {
 
         TabContent() {
           Column({ space: 8 }) {
-            Button('选择原图发送').onClick(() => this.pickAndSendImages(''))
+            Button('选择原图发送').onClick(() => {
+              this.pickAndSendImages('');
+            })
             List({ space: 8 }) {
               ForEach(this.transfers, (t: TransferRecord) => {
                 ListItem() {

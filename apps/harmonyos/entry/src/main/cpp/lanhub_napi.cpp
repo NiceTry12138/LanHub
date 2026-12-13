@@ -231,7 +231,7 @@ napi_value js_get_fp(napi_env env, napi_callback_info) {
     return ret;
 }
 
-EXTERN_C_START
+extern "C" {
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"init", nullptr, js_init, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -250,7 +250,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;
 }
-EXTERN_C_END
+}
 
 static napi_module lanhubModule = {
     .nm_version = 1,
