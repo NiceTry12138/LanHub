@@ -1,4 +1,4 @@
-name: Build LanHub (C++ Core + macOS + Android)
+name: Build & Release LanHub
 
 on:
   push:
@@ -6,7 +6,51 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: lanhub-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  version:
+    name: Compute Next Version (+1)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+      version_name: ${{ steps.bump.outputs.version_name }}
+      version_code: ${{ steps.bump.outputs.version_code }}
+    steps:
+      - name: Checkout repository with tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next semantic version
+        id: bump
+        shell: bash
+        run: |
+          git fetch --tags --force
+          LATEST_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
+          if [ -z "$LATEST_TAG" ]; then
+            MAJOR=0
+            MINOR=1
+            PATCH=1
+          else
+            VER="${LATEST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
+            PATCH=$((10#$PATCH + 1))
+          fi
+          TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          VERSION_NAME="${MAJOR}.${MINOR}.${PATCH}"
+          VERSION_CODE=$((10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH))
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "Next release version: $TAG (versionCode=$VERSION_CODE)"
+
   cpp-core-test:
     name: C++ Core Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -30,7 +74,7 @@ jobs:
   android-apk:
     name: Build Android APK (Kotlin + C++ JNI)
     runs-on: ubuntu-latest
-    needs: cpp-core-test
+    needs: [ version, cpp-core-test ]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,19 +91,29 @@ jobs:
           gradle-version: "8.10.2"
 
       - name: Build Debug APK
-        run: gradle -p apps/android :app:assembleDebug --stacktrace
+        run: |
+          gradle -p apps/android :app:assembleDebug \
+            -PappVersionName="${{ needs.version.outputs.version_name }}" \
+            -PappVersionCode="${{ needs.version.outputs.version_code }}" \
+            --stacktrace
+
+      - name: Prepare versioned APK
+        run: |
+          mkdir -p dist
+          cp apps/android/app/build/outputs/apk/debug/app-debug.apk \
+            "dist/LanHub-Android-${{ needs.version.outputs.tag }}.apk"
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lanhub-android-debug-apk
-          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          name: lanhub-android-apk
+          path: dist/LanHub-Android-${{ needs.version.outputs.tag }}.apk
           if-no-files-found: error
 
   macos-app:
     name: Build macOS App (SwiftUI + C++ Core)
     runs-on: macos-latest
-    needs: cpp-core-test
+    needs: [ version, cpp-core-test ]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -68,11 +122,15 @@ jobs:
         run: swift build -c release
 
       - name: Package LanHub.app Bundle
+        env:
+          VERSION_NAME: ${{ needs.version.outputs.version_name }}
+          VERSION_CODE: ${{ needs.version.outputs.version_code }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
         run: |
           APP_DIR="dist/LanHub.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
           cp .build/release/LanHubMac "$APP_DIR/Contents/MacOS/LanHubMac"
-          cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+          cat > "$APP_DIR/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -86,9 +144,9 @@ jobs:
               <key>CFBundlePackageType</key>
               <string>APPL</string>
               <key>CFBundleShortVersionString</key>
-              <string>0.1.0</string>
+              <string>${VERSION_NAME}</string>
               <key>CFBundleVersion</key>
-              <string>1</string>
+              <string>${VERSION_CODE}</string>
               <key>LSMinimumSystemVersion</key>
               <string>13.0</string>
               <key>NSLocalNetworkUsageDescription</key>
@@ -96,11 +154,39 @@ jobs:
           </dict>
           </plist>
           EOF
-          cd dist && zip -r ../LanHub-macOS.zip LanHub.app
+          cd dist && zip -r "../LanHub-macOS-${RELEASE_TAG}.zip" LanHub.app
 
       - name: Upload macOS App Artifact
         uses: actions/upload-artifact@v4
         with:
           name: lanhub-macos-app
-          path: LanHub-macOS.zip
+          path: LanHub-macOS-${{ needs.version.outputs.tag }}.zip
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release (${{ needs.version.outputs.tag }})
+    runs-on: ubuntu-latest
+    needs: [ version, android-apk, macos-app ]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify release assets
+        run: ls -lh release-assets
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          gh release create "$RELEASE_TAG" release-assets/* \
+            --title "LanHub $RELEASE_TAG" \
+            --generate-notes \
+            --target "${{ github.sha }}"

@@ -4,6 +4,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val appVersionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 1
+val appVersionName = (project.findProperty("appVersionName") as? String) ?: "0.1.0"
+
 android {
     namespace = "com.lanhub.app"
     compileSdk = 35
@@ -12,8 +15,8 @@ android {
         applicationId = "com.lanhub.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-m1"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
