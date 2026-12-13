@@ -1402,7 +1402,9 @@ void LanhubEngine::sync_and_prune_loop() {
             push_status_to_session(s);
         }
 
-        for (const auto& [ip, port] : reconnect_targets) {
+        for (const auto& target : reconnect_targets) {
+            const std::string ip = target.first;
+            const uint16_t port = target.second;
             std::lock_guard<std::mutex> wlock(worker_mutex_);
             worker_threads_.emplace_back([this, ip, port]() {
                 int fd = tcp_connect_ipv4(ip, port, 2000);
