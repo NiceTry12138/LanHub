@@ -112,10 +112,17 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          gradle -p apps/android :app:assembleDebug \
+          set -o pipefail
+          if ! gradle -p apps/android :app:assembleDebug \
             -PappVersionName="${{ needs.prepare-release.outputs.version_name }}" \
             -PappVersionCode="${{ needs.prepare-release.outputs.version_code }}" \
-            --stacktrace
+            --stacktrace > /tmp/android_build.log 2>&1; then
+            cat /tmp/android_build.log
+            ERR_SUMMARY=$(grep -E "e: file://|error:|FAILURE:|What went wrong" -A 2 /tmp/android_build.log | head -n 30 | tr '\n' ' ' | cut -c1-1200)
+            echo "::error::Android build failed: $ERR_SUMMARY"
+            exit 1
+          fi
+          cat /tmp/android_build.log
 
       - name: Upload Android APK to Release
         if: needs.prepare-release.outputs.should_release == 'true'
@@ -172,6 +179,8 @@ jobs:
               <string>13.0</string>
               <key>NSLocalNetworkUsageDescription</key>
               <string>LanHub 需要访问局域网以发现并连接你的其他设备。</string>
+              <key>NSScreenCaptureUsageDescription</key>
+              <string>LanHub 需要录屏权限，以便已配对的局域网设备免确认远程查看此 Mac 屏幕。</string>
           </dict>
           </plist>
           EOF
@@ -388,9 +397,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Promote Release to Latest
+      - name: Promote Release to Latest & Clean Old Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           gh release edit "$RELEASE_TAG" --prerelease=false --latest
+          OLD_TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName')
+          for old in $OLD_TAGS; do
+            if [ "$old" != "$RELEASE_TAG" ]; then
+              echo "Deleting old release and tag: $old"
+              gh release delete "$old" --yes --cleanup-tag || true
+            fi
+          done

@@ -29,8 +29,22 @@ android {
         }
     }
 
+    signingConfigs {
+        create("lanhubDev") {
+            storeFile = file("lanhub-dev.p12")
+            storeType = "PKCS12"
+            storePassword = "lanhub123"
+            keyAlias = "lanhub"
+            keyPassword = "lanhub123"
+        }
+    }
+
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("lanhubDev")
+        }
         release {
+            signingConfig = signingConfigs.getByName("lanhubDev")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

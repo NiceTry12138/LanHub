@@ -119,6 +119,22 @@ private struct NotificationsEnvelope: Decodable {
     let items_json: String
 }
 
+private struct RemoteSessionPayload: Decodable {
+    let action: String
+    let peer_id: String
+    let peer_name: String
+    let max_fps: Int?
+    let max_width: Int?
+    let bitrate_kbps: Int?
+}
+
+struct RemoteControlTarget: Identifiable {
+    let peerId: String
+    let peerName: String
+    let peerOs: String
+    var id: String { peerId }
+}
+
 struct LogEntry: Identifiable {
     let id = UUID()
     let timestamp: String
@@ -154,7 +170,20 @@ final class LanHubViewModel: ObservableObject {
     // Remote notifications (keyed by peer_name)
     @Published var remoteNotifications: [String: [RemoteNotificationItem]] = [:]
 
+    // Remote Control state (Host + Controller)
+    @Published var allowUnattendedRemote: Bool = true
+    @Published var controlledByPeerName: String? = nil
+    @Published var remoteControlTarget: RemoteControlTarget? = nil
+    @Published var remoteScreenImage: CGImage? = nil
+    @Published var hasScreenPermission: Bool = MacRemotePermissions.hasScreenRecordingPermission()
+    @Published var hasAccessibilityPermission: Bool = MacRemotePermissions.hasAccessibilityPermission()
+
     private var handle: OpaquePointer?
+    private let screenHost = MacScreenHost()
+    private let inputInjector = MacInputInjector()
+    private let remoteToast = MacRemoteToastWindow()
+    nonisolated private let videoDecoder = MacH264Decoder()
+    private var activeHostPeerId: String? = nil
     private let metricsCollector = MacSystemMetricsCollector()
     private var metricsTimer: Timer?
     private var clipboardTimer: Timer?
@@ -180,7 +209,9 @@ final class LanHubViewModel: ObservableObject {
     deinit {
         metricsTimer?.invalidate()
         clipboardTimer?.invalidate()
+        screenHost.stop()
         if let h = handle {
+            lanhub_set_video_callback(h, nil, nil)
             lanhub_set_event_callback(h, nil, nil)
             lanhub_stop(h)
             lanhub_destroy(h)
@@ -226,6 +257,17 @@ final class LanHubViewModel: ObservableObject {
                 vm.handleCoreEvent(type: eventType, json: json)
             }
         }, unmanagedSelf)
+
+        videoDecoder.onDecodedImage = { [weak self] img in
+            self?.remoteScreenImage = img
+        }
+        lanhub_set_video_callback(h, { peerIdPtr, _, _, codec, _, dataPtr, len, userData in
+            guard let userData, let dataPtr, len > 0 else { return }
+            let peerId = peerIdPtr.map { String(cString: $0) } ?? ""
+            let data = Data(bytes: dataPtr, count: len)
+            let vm = Unmanaged<LanHubViewModel>.fromOpaque(userData).takeUnretainedValue()
+            vm.handleIncomingVideoFrame(peerId: peerId, codec: codec, data: data)
+        }, unmanagedSelf)
     }
 
     func startEngine() {
@@ -238,6 +280,8 @@ final class LanHubViewModel: ObservableObject {
     }
 
     func stopEngine() {
+        stopHostingScreen()
+        stopControlling()
         guard let h = handle, isRunning else { return }
         lanhub_stop(h)
         isRunning = false
@@ -380,11 +424,136 @@ final class LanHubViewModel: ObservableObject {
 
     func copyAllLogs() {
         let text = logs.map { "[\($0.timestamp)] [\($0.level.uppercased())] \($0.message)" }.joined(separator: "\n")
-        ignoreNextPasteboardChange = true
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         lastPasteboardChangeCount = NSPasteboard.general.changeCount
         showBanner("已复制全部日志")
+    }
+
+    // MARK: - Remote Control Actions
+
+    func refreshRemotePermissions() {
+        hasScreenPermission = MacRemotePermissions.hasScreenRecordingPermission()
+        hasAccessibilityPermission = MacRemotePermissions.hasAccessibilityPermission()
+    }
+
+    func requestScreenPermission() {
+        MacRemotePermissions.requestScreenRecordingPermission()
+        refreshRemotePermissions()
+    }
+
+    func requestAccessibilityPermission() {
+        MacRemotePermissions.requestAccessibilityPermission()
+        refreshRemotePermissions()
+    }
+
+    func startControlling(peer: PeerDevice) {
+        guard let h = handle else { return }
+        videoDecoder.reset()
+        remoteScreenImage = nil
+        remoteControlTarget = RemoteControlTarget(peerId: peer.device_id, peerName: peer.device_name, peerOs: peer.os)
+        peer.device_id.withCString { ptr in
+            _ = lanhub_remote_request_start(h, ptr, 25, 1280, 3000)
+        }
+    }
+
+    func stopControlling() {
+        guard let h = handle, let target = remoteControlTarget else { return }
+        target.peerId.withCString { ptr in
+            _ = lanhub_remote_request_stop(h, ptr)
+        }
+        remoteControlTarget = nil
+        remoteScreenImage = nil
+        videoDecoder.reset()
+    }
+
+    func sendRemotePointer(action: String, nx: Double, ny: Double, dx: Double = 0, dy: Double = 0) {
+        guard let target = remoteControlTarget else { return }
+        let dict: [String: Any] = [
+            "kind": "pointer",
+            "action": action,
+            "nx": nx,
+            "ny": ny,
+            "dx": dx,
+            "dy": dy
+        ]
+        sendRemoteInputDict(peerId: target.peerId, dict: dict)
+    }
+
+    func sendRemoteKey(_ keyName: String) {
+        guard let target = remoteControlTarget else { return }
+        sendRemoteInputDict(peerId: target.peerId, dict: ["kind": "key", "action": "press", "key": keyName])
+    }
+
+    func sendRemoteText(_ text: String) {
+        guard !text.isEmpty, let target = remoteControlTarget else { return }
+        sendRemoteInputDict(peerId: target.peerId, dict: ["kind": "key", "action": "text", "text": text])
+    }
+
+    func sendRemoteSystemAction(_ action: String) {
+        guard let target = remoteControlTarget else { return }
+        sendRemoteInputDict(peerId: target.peerId, dict: ["kind": "system", "action": action])
+    }
+
+    private func sendRemoteInputDict(peerId: String, dict: [String: Any]) {
+        guard let h = handle,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let json = String(data: data, encoding: .utf8) else { return }
+        peerId.withCString { pidPtr in
+            json.withCString { jsonPtr in
+                _ = lanhub_remote_send_input(h, pidPtr, jsonPtr)
+            }
+        }
+    }
+
+    nonisolated private func handleIncomingVideoFrame(peerId: String, codec: UInt8, data: Data) {
+        videoDecoder.decode(codec: codec, data: data)
+    }
+
+    private func startHostingScreen(for peerId: String, peerName: String, maxFps: Int, maxWidth: Int, bitrateKbps: Int) {
+        guard allowUnattendedRemote else {
+            appendLog(level: "warn", message: "Remote control request ignored (disabled by local toggle)")
+            return
+        }
+        activeHostPeerId = peerId
+        controlledByPeerName = peerName
+        remoteToast.show(message: "正在被 \(peerName) 远程控制")
+        showBanner("正在被 \(peerName) 远程控制")
+
+        let coreHandle = self.handle
+        screenHost.start(
+            maxFps: maxFps,
+            maxWidth: maxWidth,
+            bitrateKbps: bitrateKbps,
+            onFrame: { w, h, isKey, annexB in
+                guard let ch = coreHandle else { return }
+                peerId.withCString { pidPtr in
+                    annexB.withUnsafeBytes { raw in
+                        if let base = raw.bindMemory(to: UInt8.self).baseAddress {
+                            _ = lanhub_remote_send_video_frame(
+                                ch, pidPtr, w, h,
+                                UInt8(LANHUB_CODEC_H264_ANNEXB.rawValue),
+                                isKey ? 1 : 0,
+                                base, annexB.count
+                            )
+                        }
+                    }
+                }
+            },
+            onError: { [weak self] err in
+                DispatchQueue.main.async {
+                    self?.appendLog(level: "error", message: err)
+                    self?.showBanner(err)
+                }
+            }
+        )
+    }
+
+    func stopHostingScreen() {
+        screenHost.stop()
+        activeHostPeerId = nil
+        controlledByPeerName = nil
+        remoteToast.hide()
     }
 
     // MARK: - Timers
@@ -546,6 +715,33 @@ final class LanHubViewModel: ObservableObject {
                let itemsData = env.items_json.data(using: .utf8),
                let items = try? JSONDecoder().decode([RemoteNotificationItem].self, from: itemsData) {
                 remoteNotifications[env.peer_name] = items
+            }
+        case LANHUB_EVENT_REMOTE_SESSION:
+            if let req = try? JSONDecoder().decode(RemoteSessionPayload.self, from: data) {
+                if req.action == "start" {
+                    startHostingScreen(
+                        for: req.peer_id,
+                        peerName: req.peer_name,
+                        maxFps: req.max_fps ?? 25,
+                        maxWidth: req.max_width ?? 1280,
+                        bitrateKbps: req.bitrate_kbps ?? 3000
+                    )
+                } else if req.action == "stop" {
+                    if activeHostPeerId == req.peer_id {
+                        stopHostingScreen()
+                    }
+                    if remoteControlTarget?.peerId == req.peer_id {
+                        remoteControlTarget = nil
+                        remoteScreenImage = nil
+                        videoDecoder.reset()
+                    }
+                } else if req.action == "keyframe" {
+                    screenHost.requestKeyframe()
+                }
+            }
+        case LANHUB_EVENT_REMOTE_INPUT:
+            if allowUnattendedRemote && activeHostPeerId != nil {
+                inputInjector.handleInputJson(json)
             }
         default:
             break

@@ -113,6 +113,12 @@ struct ContentView: View {
             .frame(width: 400)
             .onAppear { pinInputText = "" }
         }
+        .sheet(item: $vm.remoteControlTarget) { target in
+            MacRemoteViewerSheet(vm: vm, target: target)
+                .onDisappear {
+                    vm.stopControlling()
+                }
+        }
     }
 
     private func submitCurrentPin(sessionId: String) {
@@ -193,36 +199,71 @@ struct ContentView: View {
     }
 
     private var devicesView: some View {
-        Group {
-            if vm.peers.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "wifi")
-                        .font(.system(size: 40))
-                        .foregroundStyle(.secondary)
-                    Text("正在扫描局域网内的 LanHub 设备...")
-                        .font(.headline)
-                    Text("请确保 Android 或其他设备已打开 LanHub 且位于同一局域网（UDP 53318）")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Button("重新发送发现广播") {
-                        vm.triggerScan()
-                    }
-                    .buttonStyle(.borderedProminent)
+        VStack(spacing: 0) {
+            // Remote control host status & permissions strip
+            HStack(spacing: 12) {
+                Toggle("允许已配对设备免确认远控", isOn: $vm.allowUnattendedRemote)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+
+                if let controller = vm.controlledByPeerName {
+                    Text("🔴 正在被 \(controller) 远程控制")
+                        .font(.caption.bold())
+                        .foregroundStyle(.red)
+                    Button("断开") { vm.stopHostingScreen() }
+                        .controlSize(.mini)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 14)], spacing: 14) {
-                        ForEach(vm.peers) { peer in
-                            PeerCardView(
-                                peer: peer,
-                                onPair: { vm.startPair(peerId: peer.device_id) },
-                                onUnpair: { vm.unpair(peerId: peer.device_id) },
-                                onSendImage: { vm.pickAndSendImages(toPeerId: peer.device_id) }
-                            )
+
+                Spacer()
+
+                if !vm.hasScreenPermission {
+                    Button("授权录屏权限") { vm.requestScreenPermission() }
+                        .controlSize(.mini)
+                }
+                if !vm.hasAccessibilityPermission {
+                    Button("授权控制权限(辅助功能)") { vm.requestAccessibilityPermission() }
+                        .controlSize(.mini)
+                }
+                Button("刷新权限") { vm.refreshRemotePermissions() }
+                    .controlSize(.mini)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color.secondary.opacity(0.06))
+            Divider()
+
+            Group {
+                if vm.peers.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "wifi")
+                            .font(.system(size: 40))
+                            .foregroundStyle(.secondary)
+                        Text("正在扫描局域网内的 LanHub 设备...")
+                            .font(.headline)
+                        Text("请确保 Android 或其他设备已打开 LanHub 且位于同一局域网（UDP 53318）")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button("重新发送发现广播") {
+                            vm.triggerScan()
                         }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 14)], spacing: 14) {
+                            ForEach(vm.peers) { peer in
+                                PeerCardView(
+                                    peer: peer,
+                                    onPair: { vm.startPair(peerId: peer.device_id) },
+                                    onUnpair: { vm.unpair(peerId: peer.device_id) },
+                                    onSendImage: { vm.pickAndSendImages(toPeerId: peer.device_id) },
+                                    onRemoteControl: { vm.startControlling(peer: peer) }
+                                )
+                            }
+                        }
+                        .padding(16)
+                    }
                 }
             }
         }
@@ -505,6 +546,7 @@ private struct PeerCardView: View {
     let onPair: () -> Void
     let onUnpair: () -> Void
     let onSendImage: () -> Void
+    let onRemoteControl: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -557,6 +599,10 @@ private struct PeerCardView: View {
                     .foregroundStyle(.tertiary)
                 Spacer()
                 if peer.paired {
+                    Button("远程控制") { onRemoteControl() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!peer.connected)
                     Button("发图") { onSendImage() }
                         .controlSize(.small)
                         .disabled(!peer.connected)

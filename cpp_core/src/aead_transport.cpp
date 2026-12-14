@@ -941,6 +941,27 @@ bool EncryptedChannel::send_binary_chunk(std::string_view transfer_id, const uin
     return send_encrypted_payload(plain.data(), plain.size());
 }
 
+bool EncryptedChannel::send_video_frame(
+    uint16_t width,
+    uint16_t height,
+    uint8_t codec,
+    uint8_t is_keyframe,
+    const uint8_t* data,
+    size_t len
+) {
+    if (data == nullptr || len == 0 || len > kMaxFrameBytes - 64) return false;
+    std::vector<uint8_t> plain(7 + len);
+    plain[0] = static_cast<uint8_t>(FrameKind::VideoFrame);
+    plain[1] = static_cast<uint8_t>((width >> 8) & 0xffU);
+    plain[2] = static_cast<uint8_t>(width & 0xffU);
+    plain[3] = static_cast<uint8_t>((height >> 8) & 0xffU);
+    plain[4] = static_cast<uint8_t>(height & 0xffU);
+    plain[5] = codec;
+    plain[6] = is_keyframe;
+    std::memcpy(plain.data() + 7, data, len);
+    return send_encrypted_payload(plain.data(), plain.size());
+}
+
 int EncryptedChannel::recv_frame(DecryptedFrame& out_frame) {
     if (!handshake_done_ || sock_fd_ < 0) return -1;
 
@@ -979,6 +1000,18 @@ int EncryptedChannel::recv_frame(DecryptedFrame& out_frame) {
         out_frame.json.clear();
         out_frame.transfer_id.assign(reinterpret_cast<const char*>(plain.data() + 3), id_len);
         out_frame.bytes.assign(plain.begin() + 3 + id_len, plain.end());
+        return 1;
+    }
+    if (kind == static_cast<uint8_t>(FrameKind::VideoFrame)) {
+        if (plain.size() < 8) return -1;
+        out_frame.kind = FrameKind::VideoFrame;
+        out_frame.json.clear();
+        out_frame.transfer_id.clear();
+        out_frame.video_width = static_cast<uint16_t>((plain[1] << 8) | plain[2]);
+        out_frame.video_height = static_cast<uint16_t>((plain[3] << 8) | plain[4]);
+        out_frame.video_codec = plain[5];
+        out_frame.video_keyframe = plain[6];
+        out_frame.bytes.assign(plain.begin() + 7, plain.end());
         return 1;
     }
     return -1;

@@ -91,6 +91,7 @@ public:
     void stop();
 
     void set_event_callback(LanhubEventCallback cb, void* user_data);
+    void set_video_callback(LanhubVideoCallback cb, void* user_data);
     void trigger_scan();
     void update_local_status(const LanhubLocalStatus& status);
     void update_local_notifications(const std::string& notifications_json);
@@ -109,6 +110,21 @@ public:
         const std::string& file_path,
         const std::string& display_name
     );
+
+    /* Remote Control */
+    bool remote_request_start(const std::string& peer_device_id, int32_t max_fps, int32_t max_width, int32_t bitrate_kbps);
+    bool remote_request_stop(const std::string& peer_device_id);
+    bool remote_request_keyframe(const std::string& peer_device_id);
+    bool remote_send_video_frame(
+        const std::string& peer_device_id,
+        uint16_t width,
+        uint16_t height,
+        uint8_t codec,
+        uint8_t is_keyframe,
+        const uint8_t* data,
+        size_t len
+    );
+    bool remote_send_input(const std::string& peer_device_id, const std::string& input_json);
 
     const std::string& device_id() const { return identity_.device_id; }
     const std::string& fp_short() const { return identity_.fp_short; }
@@ -170,6 +186,9 @@ private:
     mutable std::mutex callback_mutex_;
     LanhubEventCallback callback_ = nullptr;
     void* callback_user_data_ = nullptr;
+    LanhubVideoCallback video_callback_ = nullptr;
+    void* video_callback_user_data_ = nullptr;
+    std::atomic<int> video_in_flight_{0};
 
     mutable std::mutex state_mutex_;
     LanhubLocalStatus local_status_{-1, 0, 0, 0, -1};

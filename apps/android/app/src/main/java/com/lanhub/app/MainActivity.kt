@@ -1,5 +1,6 @@
 package com.lanhub.app
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -7,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -83,6 +85,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -101,6 +104,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var multicastLock: MulticastLockHelper
     private lateinit var metricsCollector: DeviceMetricsCollector
     private lateinit var bridge: LanHubBridge
+    private lateinit var screenHost: AndroidScreenEncoderHost
+    private val videoDecoder = AndroidH264SurfaceDecoder()
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
@@ -109,6 +114,15 @@ class MainActivity : ComponentActivity() {
     private var fingerprintShort by mutableStateOf("")
     private var localMetrics by mutableStateOf(LocalMetrics())
     private var selectedTab by mutableIntStateOf(0)
+
+    // Remote Control Host + Viewer State
+    private var isStandbyReady by mutableStateOf(LanHubScreenCaptureService.isStandbyActive)
+    private var isAccessibilityReady by mutableStateOf(LanHubAccessibilityService.isEnabled())
+    private var activeHostPeerId: String? = null
+    private var controlledByPeerName by mutableStateOf<String?>(null)
+    private var remoteViewingPeer by mutableStateOf<PeerDevice?>(null)
+    private var remoteVideoWidth by mutableIntStateOf(0)
+    private var remoteVideoHeight by mutableIntStateOf(0)
 
     // Pairing dialogs
     private var pinDisplayEvent by mutableStateOf<PairPinDisplayEvent?>(null)
@@ -138,11 +152,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val mediaProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val svcIntent = Intent(this, LanHubScreenCaptureService::class.java).apply {
+                putExtra(LanHubScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(LanHubScreenCaptureService.EXTRA_RESULT_DATA, result.data)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svcIntent)
+            } else {
+                startService(svcIntent)
+            }
+            appendLog("info", "Remote screen standby enabled (unattended ready)")
+            Toast.makeText(this, "远控待机已开启：已配对设备可直接免确认连接", Toast.LENGTH_SHORT).show()
+        } else {
+            appendLog("warn", "User cancelled MediaProjection permission")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         multicastLock = MulticastLockHelper(this)
         metricsCollector = DeviceMetricsCollector(this)
+        screenHost = AndroidScreenEncoderHost(this)
+
+        LanHubScreenCaptureService.onStandbyStateChanged = { active ->
+            runOnUiThread {
+                isStandbyReady = active
+                if (!active) {
+                    stopHostingScreen()
+                }
+            }
+        }
 
         bridge = LanHubBridge(
             onPeersChanged = { updated ->
@@ -208,6 +252,25 @@ class MainActivity : ComponentActivity() {
                         Toast.makeText(this, "已收到图片：${item.fileName}", Toast.LENGTH_SHORT).show()
                     }
                 }
+            },
+            onRemoteSession = { ev ->
+                runOnUiThread { handleRemoteSessionEvent(ev) }
+            },
+            onRemoteInput = { inputJson ->
+                if (activeHostPeerId != null) {
+                    LanHubAccessibilityService.instance?.handleRemoteInput(inputJson)
+                }
+            },
+            onVideoFrame = { peerId, width, height, codec, isKeyframe, data ->
+                if (codec == LanHubBridge.CODEC_H264_ANNEXB && remoteViewingPeer?.deviceId == peerId) {
+                    if (remoteVideoWidth != width || remoteVideoHeight != height) {
+                        runOnUiThread {
+                            remoteVideoWidth = width
+                            remoteVideoHeight = height
+                        }
+                    }
+                    videoDecoder.feedFrame(width, height, isKeyframe, data)
+                }
             }
         )
 
@@ -224,32 +287,56 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    LanHubScreen(
-                        isRunning = isRunning,
-                        deviceId = deviceId,
-                        fpShort = fingerprintShort,
-                        localMetrics = localMetrics,
-                        peers = peers,
-                        clipboardHistory = clipboardHistory,
-                        autoApplyClipboard = autoApplyClipboard,
-                        onToggleAutoApplyClipboard = { autoApplyClipboard = it },
-                        transfers = transfers,
-                        logs = logs,
-                        selectedTab = selectedTab,
-                        onSelectTab = { selectedTab = it },
-                        onScan = { bridge.triggerScan() },
-                        onPairPeer = { peerId -> bridge.startPair(peerId) },
-                        onUnpairPeer = { peerId -> bridge.unpair(peerId) },
-                        onPickImages = { peerId ->
-                            pendingImageTargetPeerId = peerId
-                            pickImagesLauncher.launch("image/*")
-                        },
-                        onPushClipboardNow = { pushLocalClipboardToPeers() },
-                        onCopyText = { text -> writeTextToLocalClipboard(text, showToast = true) },
-                        onSaveImageToGallery = { path, name -> saveFileToGallery(path, name) },
-                        onOpenNotifSettings = { openNotificationAccessSettings() },
-                        onCopyLogs = { copyLogsToClipboard() }
-                    )
+                    val viewing = remoteViewingPeer
+                    if (viewing != null) {
+                        RemoteViewerOverlay(
+                            peer = viewing,
+                            videoWidth = remoteVideoWidth,
+                            videoHeight = remoteVideoHeight,
+                            decoder = videoDecoder,
+                            onRequestKeyframe = { bridge.remoteRequestKeyframe(viewing.deviceId) },
+                            onPointer = { action, nx, ny, dx, dy ->
+                                sendRemotePointer(viewing.deviceId, action, nx, ny, dx, dy)
+                            },
+                            onSendKey = { key -> sendRemoteKey(viewing.deviceId, key) },
+                            onSendText = { text -> sendRemoteText(viewing.deviceId, text) },
+                            onSendSystem = { act -> sendRemoteSystem(viewing.deviceId, act) },
+                            onClose = { stopControllingRemote() }
+                        )
+                    } else {
+                        LanHubScreen(
+                            isRunning = isRunning,
+                            deviceId = deviceId,
+                            fpShort = fingerprintShort,
+                            localMetrics = localMetrics,
+                            isStandbyReady = isStandbyReady,
+                            isAccessibilityReady = isAccessibilityReady,
+                            controlledByPeerName = controlledByPeerName,
+                            peers = peers,
+                            clipboardHistory = clipboardHistory,
+                            autoApplyClipboard = autoApplyClipboard,
+                            onToggleAutoApplyClipboard = { autoApplyClipboard = it },
+                            transfers = transfers,
+                            logs = logs,
+                            selectedTab = selectedTab,
+                            onSelectTab = { selectedTab = it },
+                            onScan = { bridge.triggerScan() },
+                            onToggleStandby = { toggleRemoteStandby() },
+                            onOpenAccessibility = { openAccessibilitySettings() },
+                            onPairPeer = { peerId -> bridge.startPair(peerId) },
+                            onUnpairPeer = { peerId -> bridge.unpair(peerId) },
+                            onRemoteControlPeer = { peer -> startControllingRemote(peer) },
+                            onPickImages = { peerId ->
+                                pendingImageTargetPeerId = peerId
+                                pickImagesLauncher.launch("image/*")
+                            },
+                            onPushClipboardNow = { pushLocalClipboardToPeers() },
+                            onCopyText = { text -> writeTextToLocalClipboard(text, showToast = true) },
+                            onSaveImageToGallery = { path, name -> saveFileToGallery(path, name) },
+                            onOpenNotifSettings = { openNotificationAccessSettings() },
+                            onCopyLogs = { copyLogsToClipboard() }
+                        )
+                    }
 
                     pinDisplayEvent?.let { ev ->
                         PairPinDisplayDialog(
@@ -280,30 +367,177 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val lockOk = multicastLock.acquire()
-        appendLog("info", "MulticastLock acquired: $lockOk")
-        isRunning = bridge.start()
+        isAccessibilityReady = LanHubAccessibilityService.isEnabled()
+        isStandbyReady = LanHubScreenCaptureService.isStandbyActive
+        if (!isRunning) {
+            val lockOk = multicastLock.acquire()
+            appendLog("info", "MulticastLock acquired: $lockOk")
+            isRunning = bridge.start()
+        }
         startMetricsLoop()
     }
 
     override fun onStop() {
-        metricsJob?.cancel()
-        metricsJob = null
-        bridge.stop()
-        isRunning = false
-        multicastLock.release()
+        // Keep engine alive in background ONLY when user explicitly enabled Remote Standby
+        // so remote peers can navigate away from LanHub (e.g. Home / other apps) without dropping control.
+        if (!LanHubScreenCaptureService.isStandbyActive) {
+            metricsJob?.cancel()
+            metricsJob = null
+            stopControllingRemote()
+            stopHostingScreen()
+            bridge.stop()
+            isRunning = false
+            multicastLock.release()
+        }
         super.onStop()
     }
 
     override fun onDestroy() {
+        metricsJob?.cancel()
+        stopControllingRemote()
+        stopHostingScreen()
+        LanHubScreenCaptureService.stopStandby(this)
+        LanHubScreenCaptureService.onStandbyStateChanged = null
         bridge.destroy()
+        multicastLock.release()
         super.onDestroy()
     }
+
+    // MARK: - Remote Control Logic
+
+    private fun toggleRemoteStandby() {
+        if (LanHubScreenCaptureService.isStandbyActive) {
+            stopHostingScreen()
+            LanHubScreenCaptureService.stopStandby(this)
+            isStandbyReady = false
+            Toast.makeText(this, "已关闭远控待机", Toast.LENGTH_SHORT).show()
+        } else {
+            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+        }
+    }
+
+    private fun handleRemoteSessionEvent(ev: RemoteSessionEvent) {
+        when (ev.action) {
+            "start" -> {
+                val proj = LanHubScreenCaptureService.mediaProjection
+                if (proj == null) {
+                    Toast.makeText(this, "${ev.peerName} 尝试远程控制，请先开启「远控待机」", Toast.LENGTH_LONG).show()
+                    appendLog("warn", "Remote start from ${ev.peerName} ignored: standby MediaProjection not enabled")
+                    return
+                }
+                activeHostPeerId = ev.peerId
+                controlledByPeerName = ev.peerName
+                // Non-blocking toast as requested — zero confirmation prompt
+                Toast.makeText(this, "正在被 ${ev.peerName} 远程控制", Toast.LENGTH_LONG).show()
+                appendLog("info", "Unattended remote control active by ${ev.peerName}")
+
+                screenHost.start(
+                    projection = proj,
+                    maxFps = ev.maxFps.coerceIn(10, 25),
+                    maxWidth = ev.maxWidth.coerceIn(480, 720),
+                    bitrateKbps = ev.bitrateKbps.coerceIn(1000, 3000),
+                    onFrame = { w, h, isKey, annexB ->
+                        bridge.remoteSendVideoFrame(ev.peerId, w, h, LanHubBridge.CODEC_H264_ANNEXB, isKey, annexB)
+                    },
+                    onError = { err ->
+                        runOnUiThread {
+                            appendLog("error", err)
+                            Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+            }
+            "stop" -> {
+                if (activeHostPeerId == ev.peerId) {
+                    stopHostingScreen()
+                    Toast.makeText(this, "${ev.peerName} 已断开远程控制", Toast.LENGTH_SHORT).show()
+                }
+                if (remoteViewingPeer?.deviceId == ev.peerId) {
+                    stopControllingRemote()
+                }
+            }
+            "keyframe" -> {
+                screenHost.requestKeyframe()
+            }
+        }
+    }
+
+    private fun stopHostingScreen() {
+        screenHost.stop()
+        activeHostPeerId = null
+        controlledByPeerName = null
+    }
+
+    private fun startControllingRemote(peer: PeerDevice) {
+        remoteVideoWidth = 0
+        remoteVideoHeight = 0
+        remoteViewingPeer = peer
+        bridge.remoteRequestStart(peer.deviceId, maxFps = 25, maxWidth = 1280, bitrateKbps = 3000)
+    }
+
+    private fun stopControllingRemote() {
+        val peer = remoteViewingPeer ?: return
+        bridge.remoteRequestStop(peer.deviceId)
+        videoDecoder.detachSurface()
+        remoteViewingPeer = null
+        remoteVideoWidth = 0
+        remoteVideoHeight = 0
+    }
+
+    private fun sendRemotePointer(peerId: String, action: String, nx: Double, ny: Double, dx: Double, dy: Double) {
+        val obj = JSONObject().apply {
+            put("kind", "pointer")
+            put("action", action)
+            put("nx", nx)
+            put("ny", ny)
+            put("dx", dx)
+            put("dy", dy)
+        }
+        bridge.remoteSendInput(peerId, obj.toString())
+    }
+
+    private fun sendRemoteKey(peerId: String, key: String) {
+        val obj = JSONObject().apply {
+            put("kind", "key")
+            put("action", "press")
+            put("key", key)
+        }
+        bridge.remoteSendInput(peerId, obj.toString())
+    }
+
+    private fun sendRemoteText(peerId: String, text: String) {
+        val obj = JSONObject().apply {
+            put("kind", "key")
+            put("action", "text")
+            put("text", text)
+        }
+        bridge.remoteSendInput(peerId, obj.toString())
+    }
+
+    private fun sendRemoteSystem(peerId: String, action: String) {
+        val obj = JSONObject().apply {
+            put("kind", "system")
+            put("action", action)
+        }
+        bridge.remoteSendInput(peerId, obj.toString())
+    }
+
+    private fun openAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (e: Exception) {
+            appendLog("error", "Cannot open accessibility settings: ${e.message}")
+        }
+    }
+
+    // MARK: - Metrics, Clipboard, Images, Logs
 
     private fun startMetricsLoop() {
         metricsJob?.cancel()
         metricsJob = lifecycleScope.launch {
             while (isActive) {
+                isAccessibilityReady = LanHubAccessibilityService.isEnabled()
                 val m = metricsCollector.sample()
                 localMetrics = m
                 bridge.updateLocalStatus(
@@ -398,15 +632,11 @@ class MainActivity : ComponentActivity() {
                     val displayName = queryDisplayName(uri) ?: "photo_${System.currentTimeMillis()}.jpg"
                     val tempFile = File(outDir, "${System.currentTimeMillis()}_$displayName")
                     contentResolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            input.copyTo(output)
-                        }
+                        FileOutputStream(tempFile).use { output -> input.copyTo(output) }
                     }
                     bridge.sendImageFile(targetPeerId, tempFile.absolutePath, displayName)
                 } catch (e: Exception) {
-                    withContext(Dispatchers.Main) {
-                        appendLog("error", "Failed to read picked image: ${e.message}")
-                    }
+                    withContext(Dispatchers.Main) { appendLog("error", "Failed to read picked image: ${e.message}") }
                 }
             }
         }
@@ -445,9 +675,7 @@ class MainActivity : ComponentActivity() {
                             FileInputStream(src).use { inp -> inp.copyTo(out) }
                         }
                         true
-                    } else {
-                        false
-                    }
+                    } else false
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { appendLog("error", "Save gallery failed: ${e.message}") }
@@ -480,22 +708,13 @@ class MainActivity : ComponentActivity() {
 
     private fun appendLog(level: String, message: String) {
         logs.add(UiLogEntry(timeFormat.format(Date()), level, message))
-        if (logs.size > 300) {
-            logs.removeAt(0)
-        }
+        if (logs.size > 300) logs.removeAt(0)
     }
 }
 
 @Composable
-private fun PairPinDisplayDialog(
-    event: PairPinDisplayEvent,
-    onCancel: () -> Unit
-) {
-    val formatted = if (event.pin.length == 6) {
-        "${event.pin.substring(0, 3)} ${event.pin.substring(3)}"
-    } else {
-        event.pin
-    }
+private fun PairPinDisplayDialog(event: PairPinDisplayEvent, onCancel: () -> Unit) {
+    val formatted = if (event.pin.length == 6) "${event.pin.substring(0, 3)} ${event.pin.substring(3)}" else event.pin
     AlertDialog(
         onDismissRequest = onCancel,
         title = { Text("收到配对请求") },
@@ -516,11 +735,7 @@ private fun PairPinDisplayDialog(
                 Text("有效期 ${event.expiresInSec} 秒", style = MaterialTheme.typography.bodySmall)
             }
         },
-        confirmButton = {
-            TextButton(onClick = onCancel) {
-                Text("取消")
-            }
-        }
+        confirmButton = { TextButton(onClick = onCancel) { Text("取消") } }
     )
 }
 
@@ -540,36 +755,19 @@ private fun PairPinInputDialog(
                 Text("请输入「${event.peerName}」屏幕上显示的 6 位配对码：")
                 OutlinedTextField(
                     value = pin,
-                    onValueChange = { input ->
-                        pin = input.filter { it.isDigit() }.take(6)
-                    },
+                    onValueChange = { input -> pin = input.filter { it.isDigit() }.take(6) },
                     singleLine = true,
                     label = { Text("6 位数字 PIN") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (errorMsg.isNotEmpty()) {
-                    Text(
-                        text = errorMsg,
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    Text(text = errorMsg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
             }
         },
-        confirmButton = {
-            Button(
-                onClick = { onSubmit(pin) },
-                enabled = pin.length == 6
-            ) {
-                Text("确认配对")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onCancel) {
-                Text("取消")
-            }
-        }
+        confirmButton = { Button(onClick = { onSubmit(pin) }, enabled = pin.length == 6) { Text("确认配对") } },
+        dismissButton = { TextButton(onClick = onCancel) { Text("取消") } }
     )
 }
 
@@ -580,6 +778,9 @@ private fun LanHubScreen(
     deviceId: String,
     fpShort: String,
     localMetrics: LocalMetrics,
+    isStandbyReady: Boolean,
+    isAccessibilityReady: Boolean,
+    controlledByPeerName: String?,
     peers: List<PeerDevice>,
     clipboardHistory: List<ClipboardItem>,
     autoApplyClipboard: Boolean,
@@ -589,8 +790,11 @@ private fun LanHubScreen(
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
     onScan: () -> Unit,
+    onToggleStandby: () -> Unit,
+    onOpenAccessibility: () -> Unit,
     onPairPeer: (String) -> Unit,
     onUnpairPeer: (String) -> Unit,
+    onRemoteControlPeer: (PeerDevice) -> Unit,
     onPickImages: (String) -> Unit,
     onPushClipboardNow: () -> Unit,
     onCopyText: (String) -> Unit,
@@ -656,6 +860,11 @@ private fun LanHubScreen(
             LocalStatusBanner(
                 deviceId = deviceId,
                 metrics = localMetrics,
+                isStandbyReady = isStandbyReady,
+                isAccessibilityReady = isAccessibilityReady,
+                controlledByPeerName = controlledByPeerName,
+                onToggleStandby = onToggleStandby,
+                onOpenAccessibility = onOpenAccessibility,
                 onOpenNotifSettings = onOpenNotifSettings
             )
             HorizontalDivider()
@@ -666,6 +875,7 @@ private fun LanHubScreen(
                     onScan = onScan,
                     onPairPeer = onPairPeer,
                     onUnpairPeer = onUnpairPeer,
+                    onRemoteControlPeer = onRemoteControlPeer,
                     onSendImageToPeer = onPickImages
                 )
                 1 -> ClipboardTab(
@@ -693,46 +903,68 @@ private fun LanHubScreen(
 private fun LocalStatusBanner(
     deviceId: String,
     metrics: LocalMetrics,
+    isStandbyReady: Boolean,
+    isAccessibilityReady: Boolean,
+    controlledByPeerName: String?,
+    onToggleStandby: () -> Unit,
+    onOpenAccessibility: () -> Unit,
     onOpenNotifSettings: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        val batteryText = if (metrics.batteryPct >= 0) {
-            "${metrics.batteryPct}%${if (metrics.isCharging) " ⚡" else ""}"
-        } else {
-            "--"
+        if (controlledByPeerName != null) {
+            Text(
+                text = "🔴 正在被 $controlledByPeerName 远程控制",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.labelMedium
+            )
         }
-        val notifText = if (metrics.unreadNotifications >= 0) {
-            "${metrics.unreadNotifications} 条"
-        } else {
-            "未授权"
-        }
+        val batteryText = if (metrics.batteryPct >= 0) "${metrics.batteryPct}%${if (metrics.isCharging) " ⚡" else ""}" else "--"
+        val notifText = if (metrics.unreadNotifications >= 0) "${metrics.unreadNotifications} 条" else "未授权"
         Text(
             text = "电量: $batteryText  |  ↓${formatBytesPerSec(metrics.netRxBps)} ↑${formatBytesPerSec(metrics.netTxBps)}  |  消息: $notifText",
             style = MaterialTheme.typography.bodySmall
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "本机 ID: ${deviceId.take(8)}",
-                style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace
-            )
+            OutlinedButton(
+                onClick = onToggleStandby,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    if (isStandbyReady) "远控待机:开" else "开启远控待机",
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+            if (!isAccessibilityReady) {
+                OutlinedButton(
+                    onClick = onOpenAccessibility,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text("开启点击权限", style = MaterialTheme.typography.labelSmall)
+                }
+            }
             if (metrics.unreadNotifications < 0) {
                 OutlinedButton(
                     onClick = onOpenNotifSettings,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 ) {
-                    Text("开启通知数读取", style = MaterialTheme.typography.labelSmall)
+                    Text("通知权限", style = MaterialTheme.typography.labelSmall)
                 }
             }
+            Spacer(modifier = Modifier.weight(1f))
+            Text(
+                text = deviceId.take(6),
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace
+            )
         }
     }
 }
@@ -743,6 +975,7 @@ private fun DevicesTab(
     onScan: () -> Unit,
     onPairPeer: (String) -> Unit,
     onUnpairPeer: (String) -> Unit,
+    onRemoteControlPeer: (PeerDevice) -> Unit,
     onSendImageToPeer: (String) -> Unit
 ) {
     if (peers.isEmpty()) {
@@ -755,10 +988,7 @@ private fun DevicesTab(
         ) {
             Text("正在扫描局域网设备...", style = MaterialTheme.typography.titleMedium)
             Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                "请确保 macOS 端也已打开 LanHub 并连在同一 Wi-Fi（UDP 53318）",
-                style = MaterialTheme.typography.bodySmall
-            )
+            Text("请确保其他设备也已打开 LanHub 并连在同一 Wi-Fi（UDP 53318）", style = MaterialTheme.typography.bodySmall)
             Spacer(modifier = Modifier.height(16.dp))
             Button(onClick = onScan) { Text("重新扫描") }
         }
@@ -808,15 +1038,24 @@ private fun DevicesTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (peer.paired) {
+                                Button(
+                                    onClick = { onRemoteControlPeer(peer) },
+                                    enabled = peer.connected,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Text("远程控制")
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
                                 OutlinedButton(
                                     onClick = { onSendImageToPeer(peer.deviceId) },
-                                    enabled = peer.connected
+                                    enabled = peer.connected,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Text("发图")
                                 }
-                                Spacer(modifier = Modifier.width(8.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 TextButton(onClick = { onUnpairPeer(peer.deviceId) }) {
-                                    Text("取消配对")
+                                    Text("解绑")
                                 }
                             } else {
                                 Button(onClick = { onPairPeer(peer.deviceId) }) {
@@ -854,16 +1093,12 @@ private fun ClipboardTab(
                 Spacer(modifier = Modifier.width(8.dp))
                 Switch(checked = autoApply, onCheckedChange = onToggleAutoApply)
             }
-            Button(onClick = onPushNow, enabled = hasConnectedPeer) {
-                Text("推送剪贴板")
-            }
+            Button(onClick = onPushNow, enabled = hasConnectedPeer) { Text("推送剪贴板") }
         }
         HorizontalDivider()
         if (history.isEmpty()) {
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(24.dp),
+                modifier = Modifier.fillMaxSize().padding(24.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -879,30 +1114,17 @@ private fun ClipboardTab(
             ) {
                 items(history, key = { it.clipId + it.time }) { item ->
                     Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    "${item.sourceName} · ${if (item.kind == "image") "图片" else "文本"}",
-                                    style = MaterialTheme.typography.labelMedium
-                                )
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("${item.sourceName} · ${if (item.kind == "image") "图片" else "文本"}", style = MaterialTheme.typography.labelMedium)
                                 Text(item.time, style = MaterialTheme.typography.labelSmall)
                             }
                             if (item.kind == "text") {
                                 Text(item.text, style = MaterialTheme.typography.bodyMedium)
-                                OutlinedButton(onClick = { onCopyText(item.text) }) {
-                                    Text("复制到本机剪贴板")
-                                }
+                                OutlinedButton(onClick = { onCopyText(item.text) }) { Text("复制到本机剪贴板") }
                             } else {
                                 LocalThumbnail(path = item.filePath, modifier = Modifier.fillMaxWidth().height(160.dp))
-                                OutlinedButton(
-                                    onClick = { onSaveImage(item.filePath, "clipboard_${item.clipId.take(8)}.png") }
-                                ) {
+                                OutlinedButton(onClick = { onSaveImage(item.filePath, "clipboard_${item.clipId.take(8)}.png") }) {
                                     Text("保存到相册")
                                 }
                             }
@@ -923,29 +1145,23 @@ private fun ImagesTab(
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("加密原图互传", style = MaterialTheme.typography.titleMedium)
-            Button(onClick = onPickImages, enabled = hasConnectedPeer) {
-                Text("选择原图发送")
-            }
+            Button(onClick = onPickImages, enabled = hasConnectedPeer) { Text("选择原图发送") }
         }
         HorizontalDivider()
         if (transfers.isEmpty()) {
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(24.dp),
+                modifier = Modifier.fillMaxSize().padding(24.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text("暂无图片传输记录", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(6.dp))
-                Text("配对后点击右上角选择图片，或从 macOS 发送图片到这里", style = MaterialTheme.typography.bodySmall)
+                Text("配对后点击右上角选择图片，或从其他设备发送图片到这里", style = MaterialTheme.typography.bodySmall)
             }
         } else {
             LazyColumn(
@@ -955,25 +1171,13 @@ private fun ImagesTab(
             ) {
                 items(transfers, key = { it.transferId }) { tr ->
                     Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(tr.fileName, style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    if (tr.direction == "send") "→ ${tr.peerName}" else "← ${tr.peerName}",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
+                                Text(if (tr.direction == "send") "→ ${tr.peerName}" else "← ${tr.peerName}", style = MaterialTheme.typography.labelSmall)
                             }
                             if (!tr.done) {
-                                LinearProgressIndicator(
-                                    progress = { tr.progress / 100f },
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                                LinearProgressIndicator(progress = { tr.progress / 100f }, modifier = Modifier.fillMaxWidth())
                                 Text("${tr.progress}%", style = MaterialTheme.typography.labelSmall)
                             } else if (!tr.ok) {
                                 Text("失败：${tr.error}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -982,9 +1186,7 @@ private fun ImagesTab(
                                 if (tr.savedPath.isNotEmpty()) {
                                     LocalThumbnail(path = tr.savedPath, modifier = Modifier.size(140.dp))
                                     if (tr.direction == "recv") {
-                                        OutlinedButton(onClick = { onSaveToGallery(tr.savedPath, tr.fileName) }) {
-                                            Text("保存到相册")
-                                        }
+                                        OutlinedButton(onClick = { onSaveToGallery(tr.savedPath, tr.fileName) }) { Text("保存到相册") }
                                     }
                                 }
                             }
@@ -1003,9 +1205,7 @@ private fun LocalThumbnail(path: String, modifier: Modifier = Modifier) {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, opts)
             var sample = 1
-            while (opts.outWidth / sample > 640 || opts.outHeight / sample > 640) {
-                sample *= 2
-            }
+            while (opts.outWidth / sample > 640 || opts.outHeight / sample > 640) sample *= 2
             val decOpts = BitmapFactory.Options().apply { inSampleSize = sample }
             BitmapFactory.decodeFile(path, decOpts)
         } catch (_: Exception) {
@@ -1026,9 +1226,7 @@ private fun LocalThumbnail(path: String, modifier: Modifier = Modifier) {
 private fun LogsTab(logs: List<UiLogEntry>, onCopyLogs: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {

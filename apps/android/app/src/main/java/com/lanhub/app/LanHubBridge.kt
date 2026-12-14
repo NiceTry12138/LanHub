@@ -65,6 +65,15 @@ data class TransferItem(
     val time: String
 )
 
+data class RemoteSessionEvent(
+    val action: String,
+    val peerId: String,
+    val peerName: String,
+    val maxFps: Int,
+    val maxWidth: Int,
+    val bitrateKbps: Int
+)
+
 class LanHubBridge(
     private val onPeersChanged: (List<PeerDevice>) -> Unit,
     private val onLog: (level: String, message: String) -> Unit,
@@ -72,7 +81,10 @@ class LanHubBridge(
     private val onPairInputRequired: (PairInputRequiredEvent) -> Unit,
     private val onPairResult: (PairResultEvent) -> Unit,
     private val onClipboardReceived: (ClipboardItem) -> Unit,
-    private val onTransferProgress: (TransferItem) -> Unit
+    private val onTransferProgress: (TransferItem) -> Unit,
+    private val onRemoteSession: (RemoteSessionEvent) -> Unit,
+    private val onRemoteInput: (String) -> Unit,
+    private val onVideoFrame: (peerId: String, width: Int, height: Int, codec: Int, isKeyframe: Boolean, data: ByteArray) -> Unit
 ) {
     private var nativePtr: Long = 0L
 
@@ -84,6 +96,10 @@ class LanHubBridge(
         private const val EVENT_CLIPBOARD_RECEIVED = 5
         private const val EVENT_TRANSFER_PROGRESS = 6
         private const val EVENT_PAIR_INPUT_REQUIRED = 7
+        private const val EVENT_REMOTE_SESSION = 9
+        private const val EVENT_REMOTE_INPUT = 10
+
+        const val CODEC_H264_ANNEXB = 1
 
         init {
             System.loadLibrary("lanhub_jni")
@@ -150,9 +166,31 @@ class LanHubBridge(
     fun sendImageFile(peerId: String, filePath: String, displayName: String): Boolean =
         nativePtr != 0L && nativeSendImageFile(nativePtr, peerId, filePath, displayName)
 
+    fun remoteRequestStart(peerId: String, maxFps: Int = 25, maxWidth: Int = 1280, bitrateKbps: Int = 3000): Boolean =
+        nativePtr != 0L && nativeRemoteRequestStart(nativePtr, peerId, maxFps, maxWidth, bitrateKbps)
+
+    fun remoteRequestStop(peerId: String) {
+        if (nativePtr != 0L) nativeRemoteRequestStop(nativePtr, peerId)
+    }
+
+    fun remoteRequestKeyframe(peerId: String) {
+        if (nativePtr != 0L) nativeRemoteRequestKeyframe(nativePtr, peerId)
+    }
+
+    fun remoteSendVideoFrame(peerId: String, width: Int, height: Int, codec: Int, isKeyframe: Boolean, data: ByteArray): Boolean =
+        nativePtr != 0L && nativeRemoteSendVideoFrame(nativePtr, peerId, width, height, codec, isKeyframe, data)
+
+    fun remoteSendInput(peerId: String, inputJson: String): Boolean =
+        nativePtr != 0L && nativeRemoteSendInput(nativePtr, peerId, inputJson)
+
     fun getDeviceId(): String = if (nativePtr != 0L) nativeGetDeviceId(nativePtr) else ""
 
     fun getFingerprintShort(): String = if (nativePtr != 0L) nativeGetFingerprintShort(nativePtr) else ""
+
+    @Suppress("unused")
+    fun onNativeVideoFrame(peerId: String, width: Int, height: Int, codec: Int, isKeyframe: Boolean, data: ByteArray) {
+        onVideoFrame(peerId, width, height, codec, isKeyframe, data)
+    }
 
     @Suppress("unused")
     fun onNativeEvent(eventType: Int, jsonPayload: String) {
@@ -230,6 +268,20 @@ class LanHubBridge(
                         )
                     )
                 }
+                EVENT_REMOTE_SESSION -> {
+                    val obj = JSONObject(jsonPayload)
+                    onRemoteSession(
+                        RemoteSessionEvent(
+                            action = obj.optString("action"),
+                            peerId = obj.optString("peer_id"),
+                            peerName = obj.optString("peer_name", "对端"),
+                            maxFps = obj.optInt("max_fps", 25),
+                            maxWidth = obj.optInt("max_width", 720),
+                            bitrateKbps = obj.optInt("bitrate_kbps", 2500)
+                        )
+                    )
+                }
+                EVENT_REMOTE_INPUT -> onRemoteInput(jsonPayload)
             }
         } catch (e: Exception) {
             onLog("error", "Event $eventType parse error: ${e.message}")
@@ -268,14 +320,7 @@ class LanHubBridge(
     private external fun nativeStop(ptr: Long)
     private external fun nativeDestroy(ptr: Long)
     private external fun nativeTriggerScan(ptr: Long)
-    private external fun nativeUpdateLocalStatus(
-        ptr: Long,
-        batteryPct: Int,
-        isCharging: Boolean,
-        netRxBps: Long,
-        netTxBps: Long,
-        unreadNotifications: Int
-    )
+    private external fun nativeUpdateLocalStatus(ptr: Long, batteryPct: Int, isCharging: Boolean, netRxBps: Long, netTxBps: Long, unreadNotifications: Int)
     private external fun nativeUpdateLocalNotifications(ptr: Long, notificationsJson: String)
     private external fun nativeStartPair(ptr: Long, peerId: String): Boolean
     private external fun nativeSubmitPairPin(ptr: Long, sessionId: String, pin: String): Boolean
@@ -284,6 +329,11 @@ class LanHubBridge(
     private external fun nativeSendClipboardText(ptr: Long, text: String): Boolean
     private external fun nativeSendClipboardImage(ptr: Long, pngBytes: ByteArray): Boolean
     private external fun nativeSendImageFile(ptr: Long, peerId: String, filePath: String, displayName: String): Boolean
+    private external fun nativeRemoteRequestStart(ptr: Long, peerId: String, maxFps: Int, maxWidth: Int, bitrateKbps: Int): Boolean
+    private external fun nativeRemoteRequestStop(ptr: Long, peerId: String)
+    private external fun nativeRemoteRequestKeyframe(ptr: Long, peerId: String)
+    private external fun nativeRemoteSendVideoFrame(ptr: Long, peerId: String, width: Int, height: Int, codec: Int, isKeyframe: Boolean, data: ByteArray): Boolean
+    private external fun nativeRemoteSendInput(ptr: Long, peerId: String, inputJson: String): Boolean
     private external fun nativeGetDeviceId(ptr: Long): String
     private external fun nativeGetFingerprintShort(ptr: Long): String
 }

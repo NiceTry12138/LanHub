@@ -288,6 +288,117 @@ void LanhubEngine::set_event_callback(LanhubEventCallback cb, void* user_data) {
     callback_user_data_ = user_data;
 }
 
+void LanhubEngine::set_video_callback(LanhubVideoCallback cb, void* user_data) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    video_callback_ = cb;
+    video_callback_user_data_ = user_data;
+}
+
+bool LanhubEngine::remote_request_start(
+    const std::string& peer_device_id,
+    int32_t max_fps,
+    int32_t max_width,
+    int32_t bitrate_kbps
+) {
+    std::shared_ptr<PeerSession> session;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = sessions_.find(peer_device_id);
+        if (it != sessions_.end() && it->second && it->second->active.load() && it->second->trusted.load()) {
+            session = it->second;
+        }
+    }
+    if (!session) return false;
+    std::string msg;
+    msg.append("{\"type\":\"remote_start\",\"max_fps\":");
+    msg.append(std::to_string(max_fps > 0 ? max_fps : 25));
+    msg.append(",\"max_width\":");
+    msg.append(std::to_string(max_width > 0 ? max_width : 1280));
+    msg.append(",\"bitrate_kbps\":");
+    msg.append(std::to_string(bitrate_kbps > 0 ? bitrate_kbps : 3000));
+    msg.push_back('}');
+    emit_log("info", "Requesting remote control start on " + session->peer_name);
+    return session->channel->send_json(msg);
+}
+
+bool LanhubEngine::remote_request_stop(const std::string& peer_device_id) {
+    std::shared_ptr<PeerSession> session;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = sessions_.find(peer_device_id);
+        if (it != sessions_.end() && it->second && it->second->active.load() && it->second->trusted.load()) {
+            session = it->second;
+        }
+    }
+    if (!session) return false;
+    return session->channel->send_json("{\"type\":\"remote_stop\"}");
+}
+
+bool LanhubEngine::remote_request_keyframe(const std::string& peer_device_id) {
+    std::shared_ptr<PeerSession> session;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = sessions_.find(peer_device_id);
+        if (it != sessions_.end() && it->second && it->second->active.load() && it->second->trusted.load()) {
+            session = it->second;
+        }
+    }
+    if (!session) return false;
+    return session->channel->send_json("{\"type\":\"remote_keyframe\"}");
+}
+
+bool LanhubEngine::remote_send_video_frame(
+    const std::string& peer_device_id,
+    uint16_t width,
+    uint16_t height,
+    uint8_t codec,
+    uint8_t is_keyframe,
+    const uint8_t* data,
+    size_t len
+) {
+    if (data == nullptr || len == 0) return false;
+    /* Backpressure guard: drop non-keyframe delta frames if > 2 sends are queued */
+    int inflight = video_in_flight_.fetch_add(1);
+    if (inflight >= 2 && is_keyframe == 0) {
+        video_in_flight_.fetch_sub(1);
+        return true;
+    }
+
+    std::shared_ptr<PeerSession> session;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = sessions_.find(peer_device_id);
+        if (it != sessions_.end() && it->second && it->second->active.load() && it->second->trusted.load()) {
+            session = it->second;
+        }
+    }
+    bool ok = false;
+    if (session && session->channel) {
+        ok = session->channel->send_video_frame(width, height, codec, is_keyframe, data, len);
+    }
+    video_in_flight_.fetch_sub(1);
+    return ok;
+}
+
+bool LanhubEngine::remote_send_input(const std::string& peer_device_id, const std::string& input_json) {
+    if (input_json.empty()) return false;
+    std::shared_ptr<PeerSession> session;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto it = sessions_.find(peer_device_id);
+        if (it != sessions_.end() && it->second && it->second->active.load() && it->second->trusted.load()) {
+            session = it->second;
+        }
+    }
+    if (!session) return false;
+    std::string msg;
+    msg.reserve(input_json.size() + 48);
+    msg.append("{\"type\":\"remote_input\",\"payload_json\":");
+    msg.append(json::quote(input_json));
+    msg.push_back('}');
+    return session->channel->send_json(msg);
+}
+
 void LanhubEngine::trigger_scan() {
     if (discovery_) {
         emit_log("info", "Sending LAN discovery probe");
@@ -798,11 +909,40 @@ void LanhubEngine::run_peer_session(int sock_fd, bool is_server, std::string rem
             handle_json_message(session, frame.json);
         } else if (frame.kind == FrameKind::BinaryChunk) {
             handle_binary_chunk(session, frame.transfer_id, frame.bytes);
+        } else if (frame.kind == FrameKind::VideoFrame) {
+            if (session->trusted.load() && !frame.bytes.empty()) {
+                LanhubVideoCallback vcb = nullptr;
+                void* vud = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(callback_mutex_);
+                    vcb = video_callback_;
+                    vud = video_callback_user_data_;
+                }
+                if (vcb != nullptr) {
+                    vcb(
+                        session->peer_id.c_str(),
+                        frame.video_width,
+                        frame.video_height,
+                        frame.video_codec,
+                        frame.video_keyframe,
+                        frame.bytes.data(),
+                        frame.bytes.size(),
+                        vud
+                    );
+                }
+            }
         }
     }
 
     session->active.store(false);
     session->channel->close();
+    if (session->trusted.load()) {
+        emit_event(
+            LANHUB_EVENT_REMOTE_SESSION,
+            "{\"action\":\"stop\",\"peer_id\":" + json::quote(session->peer_id) +
+                ",\"peer_name\":" + json::quote(session->peer_name) + "}"
+        );
+    }
 
     bool removed = false;
     {
@@ -1132,6 +1272,36 @@ void LanhubEngine::handle_json_message(const std::shared_ptr<PeerSession>& sessi
         ev.append(json::quote(items_json));
         ev.push_back('}');
         emit_event(LANHUB_EVENT_NOTIFICATIONS_RECEIVED, ev);
+        return;
+    }
+
+    if (type == "remote_start" || type == "remote_stop" || type == "remote_keyframe") {
+        std::string action = (type == "remote_start") ? "start" : ((type == "remote_stop") ? "stop" : "keyframe");
+        std::string ev;
+        ev.reserve(200);
+        ev.append("{\"action\":");
+        ev.append(json::quote(action));
+        ev.append(",\"peer_id\":");
+        ev.append(json::quote(session->peer_id));
+        ev.append(",\"peer_name\":");
+        ev.append(json::quote(session->peer_name));
+        ev.append(",\"max_fps\":");
+        ev.append(std::to_string(parse_i64(fields, "max_fps", 25)));
+        ev.append(",\"max_width\":");
+        ev.append(std::to_string(parse_i64(fields, "max_width", 1280)));
+        ev.append(",\"bitrate_kbps\":");
+        ev.append(std::to_string(parse_i64(fields, "bitrate_kbps", 3000)));
+        ev.push_back('}');
+        emit_log("info", "Remote session " + action + " from " + session->peer_name);
+        emit_event(LANHUB_EVENT_REMOTE_SESSION, ev);
+        return;
+    }
+
+    if (type == "remote_input") {
+        std::string payload = fields["payload_json"];
+        if (!payload.empty()) {
+            emit_event(LANHUB_EVENT_REMOTE_INPUT, payload);
+        }
         return;
     }
 

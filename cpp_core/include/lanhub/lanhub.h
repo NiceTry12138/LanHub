@@ -38,8 +38,15 @@ typedef enum LanhubEventType {
     LANHUB_EVENT_CLIPBOARD_RECEIVED = 5,
     LANHUB_EVENT_TRANSFER_PROGRESS = 6,
     LANHUB_EVENT_PAIR_INPUT_REQUIRED = 7,
-    LANHUB_EVENT_NOTIFICATIONS_RECEIVED = 8
+    LANHUB_EVENT_NOTIFICATIONS_RECEIVED = 8,
+    LANHUB_EVENT_REMOTE_SESSION = 9,
+    LANHUB_EVENT_REMOTE_INPUT = 10
 } LanhubEventType;
+
+typedef enum LanhubVideoCodec {
+    LANHUB_CODEC_H264_ANNEXB = 1,
+    LANHUB_CODEC_JPEG = 2
+} LanhubVideoCodec;
 
 typedef struct LanhubConfig {
     const char* device_id;      /* Optional; NULL or empty to auto-generate & persist */
@@ -64,6 +71,17 @@ typedef void (*LanhubEventCallback)(
     void* user_data
 );
 
+typedef void (*LanhubVideoCallback)(
+    const char* peer_device_id,
+    uint16_t width,
+    uint16_t height,
+    uint8_t codec,
+    uint8_t is_keyframe,
+    const uint8_t* data,
+    size_t len,
+    void* user_data
+);
+
 /* Lifecycle */
 LANHUB_API LanhubHandle* lanhub_create(const LanhubConfig* config);
 LANHUB_API void lanhub_destroy(LanhubHandle* handle);
@@ -74,6 +92,12 @@ LANHUB_API void lanhub_stop(LanhubHandle* handle);
 LANHUB_API void lanhub_set_event_callback(
     LanhubHandle* handle,
     LanhubEventCallback callback,
+    void* user_data
+);
+
+LANHUB_API void lanhub_set_video_callback(
+    LanhubHandle* handle,
+    LanhubVideoCallback callback,
     void* user_data
 );
 
@@ -102,6 +126,32 @@ LANHUB_API int32_t lanhub_send_image_file(
     const char* peer_device_id,
     const char* file_path,
     const char* display_name
+);
+
+/* Remote Control (Screen Video Stream + Input Injection) */
+LANHUB_API int32_t lanhub_remote_request_start(
+    LanhubHandle* handle,
+    const char* peer_device_id,
+    int32_t max_fps,
+    int32_t max_width,
+    int32_t bitrate_kbps
+);
+LANHUB_API int32_t lanhub_remote_request_stop(LanhubHandle* handle, const char* peer_device_id);
+LANHUB_API int32_t lanhub_remote_request_keyframe(LanhubHandle* handle, const char* peer_device_id);
+LANHUB_API int32_t lanhub_remote_send_video_frame(
+    LanhubHandle* handle,
+    const char* peer_device_id,
+    uint16_t width,
+    uint16_t height,
+    uint8_t codec,
+    uint8_t is_keyframe,
+    const uint8_t* data,
+    size_t len
+);
+LANHUB_API int32_t lanhub_remote_send_input(
+    LanhubHandle* handle,
+    const char* peer_device_id,
+    const char* input_json
 );
 
 /* Inspection */

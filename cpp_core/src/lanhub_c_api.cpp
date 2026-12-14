@@ -49,6 +49,16 @@ void lanhub_set_event_callback(
     }
 }
 
+void lanhub_set_video_callback(
+    LanhubHandle* handle,
+    LanhubVideoCallback callback,
+    void* user_data
+) {
+    if (handle != nullptr) {
+        handle->engine.set_video_callback(callback, user_data);
+    }
+}
+
 void lanhub_trigger_scan(LanhubHandle* handle) {
     if (handle != nullptr) {
         handle->engine.trigger_scan();
@@ -115,6 +125,50 @@ int32_t lanhub_send_image_file(
            )
                ? 0
                : -1;
+}
+
+int32_t lanhub_remote_request_start(
+    LanhubHandle* handle,
+    const char* peer_device_id,
+    int32_t max_fps,
+    int32_t max_width,
+    int32_t bitrate_kbps
+) {
+    if (handle == nullptr || peer_device_id == nullptr) return -1;
+    return handle->engine.remote_request_start(peer_device_id, max_fps, max_width, bitrate_kbps) ? 0 : -1;
+}
+
+int32_t lanhub_remote_request_stop(LanhubHandle* handle, const char* peer_device_id) {
+    if (handle == nullptr || peer_device_id == nullptr) return -1;
+    return handle->engine.remote_request_stop(peer_device_id) ? 0 : -1;
+}
+
+int32_t lanhub_remote_request_keyframe(LanhubHandle* handle, const char* peer_device_id) {
+    if (handle == nullptr || peer_device_id == nullptr) return -1;
+    return handle->engine.remote_request_keyframe(peer_device_id) ? 0 : -1;
+}
+
+int32_t lanhub_remote_send_video_frame(
+    LanhubHandle* handle,
+    const char* peer_device_id,
+    uint16_t width,
+    uint16_t height,
+    uint8_t codec,
+    uint8_t is_keyframe,
+    const uint8_t* data,
+    size_t len
+) {
+    if (handle == nullptr || peer_device_id == nullptr || data == nullptr || len == 0) return -1;
+    return handle->engine.remote_send_video_frame(peer_device_id, width, height, codec, is_keyframe, data, len) ? 0 : -1;
+}
+
+int32_t lanhub_remote_send_input(
+    LanhubHandle* handle,
+    const char* peer_device_id,
+    const char* input_json
+) {
+    if (handle == nullptr || peer_device_id == nullptr || input_json == nullptr) return -1;
+    return handle->engine.remote_send_input(peer_device_id, input_json) ? 0 : -1;
 }
 
 const char* lanhub_get_device_id(const LanhubHandle* handle) {

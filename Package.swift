@@ -29,7 +29,12 @@ let package = Package(
             dependencies: ["CLanHub"],
             path: "apps/macos/Sources",
             linkerSettings: [
-                .linkedFramework("IOKit")
+                .linkedFramework("IOKit"),
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("VideoToolbox"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("ApplicationServices")
             ]
         )
     ],

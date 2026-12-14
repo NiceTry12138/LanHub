@@ -52,14 +52,19 @@ namespace lanhub {
 
 enum class FrameKind : uint8_t {
     Json = 0x01,
-    BinaryChunk = 0x02
+    BinaryChunk = 0x02,
+    VideoFrame = 0x03
 };
 
 struct DecryptedFrame {
     FrameKind kind = FrameKind::Json;
     std::string json;             /* Filled when kind == Json */
     std::string transfer_id;      /* Filled when kind == BinaryChunk */
-    std::vector<uint8_t> bytes;   /* Filled when kind == BinaryChunk */
+    uint16_t video_width = 0;     /* Filled when kind == VideoFrame */
+    uint16_t video_height = 0;    /* Filled when kind == VideoFrame */
+    uint8_t video_codec = 0;      /* Filled when kind == VideoFrame */
+    uint8_t video_keyframe = 0;   /* Filled when kind == VideoFrame */
+    std::vector<uint8_t> bytes;   /* Filled when kind == BinaryChunk or VideoFrame */
 };
 
 struct HandshakeIdentity {
@@ -93,6 +98,14 @@ public:
 
     bool send_json(std::string_view json);
     bool send_binary_chunk(std::string_view transfer_id, const uint8_t* data, size_t len);
+    bool send_video_frame(
+        uint16_t width,
+        uint16_t height,
+        uint8_t codec,
+        uint8_t is_keyframe,
+        const uint8_t* data,
+        size_t len
+    );
 
     /* Returns: 1 = frame received, 0 = idle timeout, -1 = EOF/error */
     int recv_frame(DecryptedFrame& out_frame);
