@@ -1,26 +1,35 @@
 package com.lanhub.app
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
 import android.view.Surface
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Hardware H.264 Annex-B encoder for Android as Remote Host (MediaProjection -> VirtualDisplay -> MediaCodec).
+ * Hardware H.264 Annex-B (or optional JPEG) encoder for Android as Remote Host.
  */
 class AndroidScreenEncoderHost(private val context: Context) {
     private val running = AtomicBoolean(false)
     private var codec: MediaCodec? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var drainThread: Thread? = null
+    private var imageReader: ImageReader? = null
+    private var imageThread: HandlerThread? = null
     private var csdConfig: ByteArray? = null
 
     fun start(
@@ -28,7 +37,8 @@ class AndroidScreenEncoderHost(private val context: Context) {
         maxFps: Int,
         maxWidth: Int,
         bitrateKbps: Int,
-        onFrame: (width: Int, height: Int, isKeyframe: Boolean, annexB: ByteArray) -> Unit,
+        preferCodec: Int = 1,
+        onFrame: (width: Int, height: Int, codec: Int, isKeyframe: Boolean, payload: ByteArray) -> Unit,
         onError: (String) -> Unit
     ) {
         stop()
@@ -39,6 +49,12 @@ class AndroidScreenEncoderHost(private val context: Context) {
             val scale = if (rawW > maxWidth) maxWidth.toFloat() / rawW.toFloat() else 1.0f
             val encW = ((rawW * scale).toInt() and 0xFFFE).coerceAtLeast(360)
             val encH = ((rawH * scale).toInt() and 0xFFFE).coerceAtLeast(360)
+
+            if (preferCodec == LanHubBridge.CODEC_JPEG) {
+                startJpegCapture(projection, dm.densityDpi, encW, encH, maxFps.coerceIn(6, 15), onFrame)
+                return
+            }
+
             val fps = maxFps.coerceIn(10, 30)
             val bitrate = (bitrateKbps.coerceIn(500, 6000)) * 1000
 
@@ -96,7 +112,7 @@ class AndroidScreenEncoderHost(private val context: Context) {
                                     } else {
                                         frameBytes
                                     }
-                                    onFrame(encW, encH, isKey, payload)
+                                    onFrame(encW, encH, LanHubBridge.CODEC_H264_ANNEXB, isKey, payload)
                                 }
                             }
                             encoder.releaseOutputBuffer(outIndex, false)
@@ -113,6 +129,61 @@ class AndroidScreenEncoderHost(private val context: Context) {
             stop()
             onError("Android 录屏编码启动失败: ${e.message}")
         }
+    }
+
+    private fun startJpegCapture(
+        projection: MediaProjection,
+        densityDpi: Int,
+        encW: Int,
+        encH: Int,
+        fps: Int,
+        onFrame: (width: Int, height: Int, codec: Int, isKeyframe: Boolean, payload: ByteArray) -> Unit
+    ) {
+        val ht = HandlerThread("LanHubJpegCapture").apply { start() }
+        val handler = Handler(ht.looper)
+        val reader = ImageReader.newInstance(encW, encH, PixelFormat.RGBA_8888, 2)
+        val minIntervalMs = (1000L / fps.coerceAtLeast(1)).coerceAtLeast(60L)
+        var lastSentAt = 0L
+
+        reader.setOnImageAvailableListener({ r ->
+            val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+            try {
+                val now = System.currentTimeMillis()
+                if (!running.get() || now - lastSentAt < minIntervalMs) return@setOnImageAvailableListener
+                lastSentAt = now
+                val plane = img.planes[0]
+                val buf = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val rowPadding = rowStride - pixelStride * encW
+                val rawBmp = Bitmap.createBitmap(encW + rowPadding / pixelStride, encH, Bitmap.Config.ARGB_8888)
+                rawBmp.copyPixelsFromBuffer(buf)
+                val cropped = if (rowPadding > 0) Bitmap.createBitmap(rawBmp, 0, 0, encW, encH) else rawBmp
+                val baos = ByteArrayOutputStream(32768)
+                cropped.compress(Bitmap.CompressFormat.JPEG, 65, baos)
+                if (cropped !== rawBmp) cropped.recycle()
+                rawBmp.recycle()
+                onFrame(encW, encH, LanHubBridge.CODEC_JPEG, true, baos.toByteArray())
+            } catch (_: Exception) {
+            } finally {
+                img.close()
+            }
+        }, handler)
+
+        val vd = projection.createVirtualDisplay(
+            "LanHubRemoteJpeg",
+            encW,
+            encH,
+            densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            handler
+        )
+        imageThread = ht
+        imageReader = reader
+        virtualDisplay = vd
+        running.set(true)
     }
 
     fun requestKeyframe() {
@@ -138,6 +209,16 @@ class AndroidScreenEncoderHost(private val context: Context) {
         }
         virtualDisplay = null
         try {
+            imageReader?.close()
+        } catch (_: Exception) {
+        }
+        imageReader = null
+        try {
+            imageThread?.quitSafely()
+        } catch (_: Exception) {
+        }
+        imageThread = null
+        try {
             codec?.stop()
             codec?.release()
         } catch (_: Exception) {
@@ -148,7 +229,7 @@ class AndroidScreenEncoderHost(private val context: Context) {
 }
 
 /**
- * Hardware H.264 Annex-B Surface decoder for Android as Remote Controller.
+ * Hardware H.264 Annex-B + JPEG Canvas Surface decoder for Android as Remote Controller.
  */
 class AndroidH264SurfaceDecoder {
     private val lock = Any()
@@ -172,10 +253,28 @@ class AndroidH264SurfaceDecoder {
         }
     }
 
-    fun feedFrame(width: Int, height: Int, isKeyframe: Boolean, annexB: ByteArray) {
+    fun feedFrame(width: Int, height: Int, codec: Int, isKeyframe: Boolean, payload: ByteArray) {
         synchronized(lock) {
             val surf = surface ?: return
             if (!surf.isValid) return
+
+            if (codec == LanHubBridge.CODEC_JPEG) {
+                if (configured) releaseLocked()
+                try {
+                    val bmp = BitmapFactory.decodeByteArray(payload, 0, payload.size) ?: return
+                    val canvas = surf.lockCanvas(null)
+                    if (canvas != null) {
+                        try {
+                            canvas.drawBitmap(bmp, null, Rect(0, 0, canvas.width, canvas.height), null)
+                        } finally {
+                            surf.unlockCanvasAndPost(canvas)
+                        }
+                    }
+                    bmp.recycle()
+                } catch (_: Exception) {
+                }
+                return
+            }
 
             if (!configured || width != currentW || height != currentH) {
                 if (!isKeyframe) return // wait for first IDR frame with SPS/PPS
@@ -207,8 +306,8 @@ class AndroidH264SurfaceDecoder {
                     val inBuf = mc.getInputBuffer(inIdx)
                     if (inBuf != null) {
                         inBuf.clear()
-                        inBuf.put(annexB)
-                        mc.queueInputBuffer(inIdx, 0, annexB.size, System.nanoTime() / 1000L, 0)
+                        inBuf.put(payload)
+                        mc.queueInputBuffer(inIdx, 0, payload.size, System.nanoTime() / 1000L, 0)
                     }
                 }
                 val info = MediaCodec.BufferInfo()

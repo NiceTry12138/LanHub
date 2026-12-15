@@ -16,6 +16,7 @@
                     <TextBlock x:Name="LocalStatusText" FontSize="12" Foreground="#4B5563" Text="初始化中..." />
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <CheckBox x:Name="AllowUnattendedRemoteCheck" Content="允许免确认远控" IsChecked="True" VerticalAlignment="Center" Margin="0,0,12,0" />
                     <Button Content="重新扫描" Padding="12,5" Margin="0,0,8,0" Click="OnScanClick" />
                     <Button Content="选择原图发送" Padding="12,5" Click="OnSendImagesAllClick" />
                 </StackPanel>
@@ -51,6 +52,8 @@
                                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                             <Button Content="6位PIN配对" Padding="10,5" Margin="4,0" Tag="{Binding DeviceId}"
                                                     Visibility="{Binding PairButtonVisibility}" Click="OnPairPeerClick" />
+                                            <Button Content="远程控制" Padding="10,5" Margin="4,0" Tag="{Binding}"
+                                                    Visibility="{Binding PairedActionsVisibility}" IsEnabled="{Binding Connected}" Click="OnRemoteControlPeerClick" />
                                             <Button Content="发图" Padding="10,5" Margin="4,0" Tag="{Binding DeviceId}"
                                                     Visibility="{Binding PairedActionsVisibility}" IsEnabled="{Binding Connected}" Click="OnSendImagePeerClick" />
                                             <Button Content="取消配对" Padding="10,5" Margin="4,0" Tag="{Binding DeviceId}"

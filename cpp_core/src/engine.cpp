@@ -298,7 +298,8 @@ bool LanhubEngine::remote_request_start(
     const std::string& peer_device_id,
     int32_t max_fps,
     int32_t max_width,
-    int32_t bitrate_kbps
+    int32_t bitrate_kbps,
+    uint8_t prefer_codec
 ) {
     std::shared_ptr<PeerSession> session;
     {
@@ -316,6 +317,8 @@ bool LanhubEngine::remote_request_start(
     msg.append(std::to_string(max_width > 0 ? max_width : 1280));
     msg.append(",\"bitrate_kbps\":");
     msg.append(std::to_string(bitrate_kbps > 0 ? bitrate_kbps : 3000));
+    msg.append(",\"prefer_codec\":");
+    msg.append(std::to_string(prefer_codec == LANHUB_CODEC_JPEG ? 2 : 1));
     msg.push_back('}');
     emit_log("info", "Requesting remote control start on " + session->peer_name);
     return session->channel->send_json(msg);
@@ -1291,6 +1294,8 @@ void LanhubEngine::handle_json_message(const std::shared_ptr<PeerSession>& sessi
         ev.append(std::to_string(parse_i64(fields, "max_width", 1280)));
         ev.append(",\"bitrate_kbps\":");
         ev.append(std::to_string(parse_i64(fields, "bitrate_kbps", 3000)));
+        ev.append(",\"prefer_codec\":");
+        ev.append(std::to_string(parse_i64(fields, "prefer_codec", 1)));
         ev.push_back('}');
         emit_log("info", "Remote session " + action + " from " + session->peer_name);
         emit_event(LANHUB_EVENT_REMOTE_SESSION, ev);

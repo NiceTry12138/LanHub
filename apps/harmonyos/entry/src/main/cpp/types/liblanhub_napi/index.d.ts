@@ -10,3 +10,7 @@ export const unpair: (peerId: string) => void;
 export const sendClipboardText: (text: string) => boolean;
 export const sendImageFile: (peerId: string, filePath: string, displayName: string) => boolean;
 export const getFingerprintShort: () => string;
+export const setVideoCallback: (cb: (peerId: string, width: number, height: number, codec: number, data: ArrayBuffer) => void) => void;
+export const remoteStart: (peerId: string, maxFps: number, maxWidth: number, preferCodec: number) => boolean;
+export const remoteStop: (peerId: string) => void;
+export const remoteSendInput: (peerId: string, inputJson: string) => boolean;

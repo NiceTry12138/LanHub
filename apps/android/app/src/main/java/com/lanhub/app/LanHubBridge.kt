@@ -71,7 +71,8 @@ data class RemoteSessionEvent(
     val peerName: String,
     val maxFps: Int,
     val maxWidth: Int,
-    val bitrateKbps: Int
+    val bitrateKbps: Int,
+    val preferCodec: Int = 1
 )
 
 class LanHubBridge(
@@ -100,6 +101,7 @@ class LanHubBridge(
         private const val EVENT_REMOTE_INPUT = 10
 
         const val CODEC_H264_ANNEXB = 1
+        const val CODEC_JPEG = 2
 
         init {
             System.loadLibrary("lanhub_jni")
@@ -277,7 +279,8 @@ class LanHubBridge(
                             peerName = obj.optString("peer_name", "对端"),
                             maxFps = obj.optInt("max_fps", 25),
                             maxWidth = obj.optInt("max_width", 720),
-                            bitrateKbps = obj.optInt("bitrate_kbps", 2500)
+                            bitrateKbps = obj.optInt("bitrate_kbps", 2500),
+                            preferCodec = obj.optInt("prefer_codec", 1)
                         )
                     )
                 }

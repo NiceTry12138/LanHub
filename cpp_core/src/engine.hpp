@@ -112,7 +112,13 @@ public:
     );
 
     /* Remote Control */
-    bool remote_request_start(const std::string& peer_device_id, int32_t max_fps, int32_t max_width, int32_t bitrate_kbps);
+    bool remote_request_start(
+        const std::string& peer_device_id,
+        int32_t max_fps,
+        int32_t max_width,
+        int32_t bitrate_kbps,
+        uint8_t prefer_codec = LANHUB_CODEC_H264_ANNEXB
+    );
     bool remote_request_stop(const std::string& peer_device_id);
     bool remote_request_keyframe(const std::string& peer_device_id);
     bool remote_send_video_frame(

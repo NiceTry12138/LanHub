@@ -1,5 +1,6 @@
 #include "json_util.hpp"
 #include "lanhub/lanhub.h"
+#include "linux_remote.hpp"
 
 #include <gtk/gtk.h>
 
@@ -160,6 +161,7 @@ struct AppState {
     LinuxMetricsCollector metrics;
     GtkWidget* window = nullptr;
     GtkWidget* status_label = nullptr;
+    GtkWidget* allow_remote_check = nullptr;
     GtkWidget* peers_box = nullptr;
     GtkWidget* notifs_box = nullptr;
     GtkWidget* clip_box = nullptr;
@@ -168,17 +170,31 @@ struct AppState {
     GtkTextBuffer* log_buffer = nullptr;
     GtkWidget* active_pin_dialog = nullptr;
     std::string last_local_clip;
+
+    lanhub_linux::RemoteToast remote_toast;
+    lanhub_linux::X11InputInjector input_injector;
+    lanhub_linux::X11ScreenHost screen_host;
+    std::string active_host_peer_id;
+    lanhub_linux::RemoteViewerWindow* viewer = nullptr;
 };
 
 struct PeerActionCtx {
     AppState* app = nullptr;
     std::string target;
+    std::string peer_name;
+    std::string peer_os;
 };
 
 struct UiEventData {
     AppState* app = nullptr;
     LanhubEventType type = LANHUB_EVENT_LOG;
     std::string payload;
+};
+
+struct UiVideoFrame {
+    AppState* app = nullptr;
+    std::string peer_id;
+    std::vector<uint8_t> jpeg;
 };
 
 void free_peer_action_ctx(gpointer ud, GClosure*) {
@@ -260,6 +276,29 @@ void on_send_img_peer_clicked(GtkButton*, gpointer ud) {
 void on_unpair_btn_clicked(GtkButton*, gpointer ud) {
     auto* ctx = static_cast<PeerActionCtx*>(ud);
     lanhub_unpair(ctx->app->handle, ctx->target.c_str());
+}
+
+void on_remote_btn_clicked(GtkButton*, gpointer ud) {
+    auto* ctx = static_cast<PeerActionCtx*>(ud);
+    AppState* app = ctx->app;
+    if (app->viewer) {
+        app->viewer->close();
+        delete app->viewer;
+        app->viewer = nullptr;
+    }
+    auto* v = new lanhub_linux::RemoteViewerWindow();
+    v->handle = app->handle;
+    v->peer_id = ctx->target;
+    v->peer_name = ctx->peer_name;
+    v->peer_os = ctx->peer_os;
+    v->on_closed = [app, v]() {
+        if (app->viewer == v) {
+            app->viewer = nullptr;
+        }
+        delete v;
+    };
+    app->viewer = v;
+    v->open(GTK_WINDOW(app->window));
 }
 
 void on_scan_clicked(GtkButton*, gpointer ud) {
@@ -412,12 +451,21 @@ void rebuild_peers_ui(AppState* app, const std::string& payload) {
             );
             gtk_box_pack_start(GTK_BOX(btns), pair_btn, FALSE, FALSE, 0);
         } else {
+            GtkWidget* remote_btn = gtk_button_new_with_label("远程控制");
+            gtk_widget_set_sensitive(remote_btn, connected ? TRUE : FALSE);
+            g_signal_connect_data(
+                remote_btn, "clicked",
+                G_CALLBACK(on_remote_btn_clicked),
+                new PeerActionCtx{app, id, name, os},
+                free_peer_action_ctx,
+                static_cast<GConnectFlags>(0)
+            );
             GtkWidget* img_btn = gtk_button_new_with_label("发图");
             gtk_widget_set_sensitive(img_btn, connected ? TRUE : FALSE);
             g_signal_connect_data(
                 img_btn, "clicked",
                 G_CALLBACK(on_send_img_peer_clicked),
-                new PeerActionCtx{app, id},
+                new PeerActionCtx{app, id, name, os},
                 free_peer_action_ctx,
                 static_cast<GConnectFlags>(0)
             );
@@ -425,10 +473,11 @@ void rebuild_peers_ui(AppState* app, const std::string& payload) {
             g_signal_connect_data(
                 unpair_btn, "clicked",
                 G_CALLBACK(on_unpair_btn_clicked),
-                new PeerActionCtx{app, id},
+                new PeerActionCtx{app, id, name, os},
                 free_peer_action_ctx,
                 static_cast<GConnectFlags>(0)
             );
+            gtk_box_pack_start(GTK_BOX(btns), remote_btn, FALSE, FALSE, 0);
             gtk_box_pack_start(GTK_BOX(btns), img_btn, FALSE, FALSE, 0);
             gtk_box_pack_start(GTK_BOX(btns), unpair_btn, FALSE, FALSE, 0);
         }
@@ -523,12 +572,74 @@ gboolean process_ui_event(gpointer raw) {
             gtk_widget_show_all(app->notifs_box);
             break;
         }
+        case LANHUB_EVENT_REMOTE_SESSION: {
+            std::string action = fields["action"];
+            std::string pid = fields["peer_id"];
+            std::string pname = fields["peer_name"].empty() ? "对端" : fields["peer_name"];
+            int max_fps = 15, max_width = 1280;
+            try { max_fps = std::stoi(fields["max_fps"]); } catch (...) {}
+            try { max_width = std::stoi(fields["max_width"]); } catch (...) {}
+
+            if (action == "start") {
+                if (app->allow_remote_check && !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->allow_remote_check))) {
+                    append_log(app, "WARN", "Remote start ignored (disabled by toggle)");
+                    break;
+                }
+                app->active_host_peer_id = pid;
+                app->remote_toast.show("正在被 " + pname + " 远程控制");
+                app->screen_host.start(app->handle, pid, max_fps, max_width);
+            } else if (action == "stop") {
+                if (app->active_host_peer_id == pid) {
+                    app->screen_host.stop();
+                    app->active_host_peer_id.clear();
+                    app->remote_toast.hide();
+                }
+                if (app->viewer && app->viewer->peer_id == pid) {
+                    app->viewer->close();
+                }
+            }
+            break;
+        }
+        case LANHUB_EVENT_REMOTE_INPUT: {
+            if (!app->active_host_peer_id.empty() &&
+                (!app->allow_remote_check || gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->allow_remote_check)))) {
+                app->input_injector.handle_input_json(ev->payload);
+            }
+            break;
+        }
         default:
             break;
     }
 
     delete ev;
     return G_SOURCE_REMOVE;
+}
+
+gboolean process_video_frame(gpointer raw) {
+    auto* vf = static_cast<UiVideoFrame*>(raw);
+    if (vf->app && vf->app->viewer && vf->app->viewer->peer_id == vf->peer_id) {
+        vf->app->viewer->update_jpeg(vf->jpeg);
+    }
+    delete vf;
+    return G_SOURCE_REMOVE;
+}
+
+void on_core_video(
+    const char* peer_id,
+    uint16_t,
+    uint16_t,
+    uint8_t codec,
+    uint8_t,
+    const uint8_t* data,
+    size_t len,
+    void* ud
+) {
+    if (codec != LANHUB_CODEC_JPEG || !data || len == 0) return;
+    auto* vf = new UiVideoFrame();
+    vf->app = static_cast<AppState*>(ud);
+    vf->peer_id = peer_id ? peer_id : "";
+    vf->jpeg.assign(data, data + len);
+    g_idle_add(process_video_frame, vf);
 }
 
 void on_core_event(LanhubEventType type, const char* payload, void* ud) {
@@ -580,6 +691,7 @@ int main(int argc, char** argv) {
 
     app.handle = lanhub_create(&cfg);
     lanhub_set_event_callback(app.handle, on_core_event, &app);
+    lanhub_set_video_callback(app.handle, on_core_video, &app);
 
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), ("LanHub - " + hostname).c_str());
@@ -599,6 +711,8 @@ int main(int argc, char** argv) {
     GtkWidget* top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     app.status_label = gtk_label_new("正在启动...");
     gtk_label_set_xalign(GTK_LABEL(app.status_label), 0.0f);
+    app.allow_remote_check = gtk_check_button_new_with_label("允许免确认远控");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app.allow_remote_check), TRUE);
     GtkWidget* scan_btn = gtk_button_new_with_label("重新扫描");
     g_signal_connect(scan_btn, "clicked", G_CALLBACK(on_scan_clicked), &app);
     GtkWidget* send_img_btn = gtk_button_new_with_label("发送原图");
@@ -606,6 +720,7 @@ int main(int argc, char** argv) {
     gtk_box_pack_start(GTK_BOX(top), app.status_label, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(top), send_img_btn, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(top), scan_btn, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(top), app.allow_remote_check, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root), top, FALSE, FALSE, 0);
 
     GtkWidget* tabs = gtk_notebook_new();
@@ -661,6 +776,12 @@ int main(int argc, char** argv) {
     gtk_widget_show_all(app.window);
     gtk_main();
 
+    app.screen_host.stop();
+    app.remote_toast.hide();
+    if (app.viewer) {
+        app.viewer->close();
+    }
+    lanhub_set_video_callback(app.handle, nullptr, nullptr);
     lanhub_set_event_callback(app.handle, nullptr, nullptr);
     lanhub_stop(app.handle);
     lanhub_destroy(app.handle);

@@ -267,14 +267,16 @@ class MainActivity : ComponentActivity() {
                 }
             },
             onVideoFrame = { peerId, width, height, codec, isKeyframe, data ->
-                if (codec == LanHubBridge.CODEC_H264_ANNEXB && remoteViewingPeer?.deviceId == peerId) {
+                if ((codec == LanHubBridge.CODEC_H264_ANNEXB || codec == LanHubBridge.CODEC_JPEG) &&
+                    remoteViewingPeer?.deviceId == peerId
+                ) {
                     if (remoteVideoWidth != width || remoteVideoHeight != height) {
                         runOnUiThread {
                             remoteVideoWidth = width
                             remoteVideoHeight = height
                         }
                     }
-                    videoDecoder.feedFrame(width, height, isKeyframe, data)
+                    videoDecoder.feedFrame(width, height, codec, isKeyframe, data)
                 }
             }
         )
@@ -444,8 +446,9 @@ class MainActivity : ComponentActivity() {
                     maxFps = ev.maxFps.coerceIn(10, 25),
                     maxWidth = ev.maxWidth.coerceIn(480, 720),
                     bitrateKbps = ev.bitrateKbps.coerceIn(1000, 3000),
-                    onFrame = { w, h, isKey, annexB ->
-                        bridge.remoteSendVideoFrame(ev.peerId, w, h, LanHubBridge.CODEC_H264_ANNEXB, isKey, annexB)
+                    preferCodec = ev.preferCodec,
+                    onFrame = { w, h, codec, isKey, payload ->
+                        bridge.remoteSendVideoFrame(ev.peerId, w, h, codec, isKey, payload)
                     },
                     onError = { err ->
                         runOnUiThread {

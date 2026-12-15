@@ -1,8 +1,10 @@
 #include "napi/native_api.h"
 #include "lanhub/lanhub.h"
 
+#include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -11,9 +13,18 @@ struct NapiEventPayload {
     std::string json;
 };
 
+struct NapiVideoPayload {
+    std::string peer_id;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    uint8_t codec = 0;
+    std::vector<uint8_t> bytes;
+};
+
 std::mutex g_mutex;
 LanhubHandle* g_handle = nullptr;
 napi_threadsafe_function g_tsfn = nullptr;
+napi_threadsafe_function g_video_tsfn = nullptr;
 
 std::string get_string_arg(napi_env env, napi_value val) {
     size_t len = 0;
@@ -51,6 +62,56 @@ void on_core_event(LanhubEventType type, const char* json_payload, void*) {
     }
 }
 
+void call_js_video(napi_env env, napi_value js_cb, void*, void* data) {
+    auto* vf = static_cast<NapiVideoPayload*>(data);
+    if (env == nullptr || js_cb == nullptr || vf == nullptr) {
+        delete vf;
+        return;
+    }
+    napi_value argv[5]{};
+    napi_create_string_utf8(env, vf->peer_id.c_str(), vf->peer_id.size(), &argv[0]);
+    napi_create_int32(env, static_cast<int32_t>(vf->width), &argv[1]);
+    napi_create_int32(env, static_cast<int32_t>(vf->height), &argv[2]);
+    napi_create_int32(env, static_cast<int32_t>(vf->codec), &argv[3]);
+    void* ab_data = nullptr;
+    napi_create_arraybuffer(env, vf->bytes.size(), &ab_data, &argv[4]);
+    if (ab_data != nullptr && !vf->bytes.empty()) {
+        std::memcpy(ab_data, vf->bytes.data(), vf->bytes.size());
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    napi_call_function(env, undef, js_cb, 5, argv, nullptr);
+    delete vf;
+}
+
+void on_core_video(
+    const char* peer_device_id,
+    uint16_t width,
+    uint16_t height,
+    uint8_t codec,
+    uint8_t,
+    const uint8_t* data,
+    size_t len,
+    void*
+) {
+    if (data == nullptr || len == 0) return;
+    napi_threadsafe_function tsfn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        tsfn = g_video_tsfn;
+    }
+    if (tsfn == nullptr) return;
+    auto* vf = new NapiVideoPayload();
+    vf->peer_id = peer_device_id ? peer_device_id : "";
+    vf->width = width;
+    vf->height = height;
+    vf->codec = codec;
+    vf->bytes.assign(data, data + len);
+    if (napi_call_threadsafe_function(tsfn, vf, napi_tsfn_nonblocking) != napi_ok) {
+        delete vf;
+    }
+}
+
 napi_value js_init(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value args[3]{};
@@ -61,6 +122,7 @@ napi_value js_init(napi_env env, napi_callback_info info) {
 
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_handle != nullptr) {
+        lanhub_set_video_callback(g_handle, nullptr, nullptr);
         lanhub_set_event_callback(g_handle, nullptr, nullptr);
         lanhub_stop(g_handle);
         lanhub_destroy(g_handle);
@@ -69,6 +131,10 @@ napi_value js_init(napi_env env, napi_callback_info info) {
     if (g_tsfn != nullptr) {
         napi_release_threadsafe_function(g_tsfn, napi_tsfn_abort);
         g_tsfn = nullptr;
+    }
+    if (g_video_tsfn != nullptr) {
+        napi_release_threadsafe_function(g_video_tsfn, napi_tsfn_abort);
+        g_video_tsfn = nullptr;
     }
 
     if (argc > 2) {
@@ -90,6 +156,7 @@ napi_value js_init(napi_env env, napi_callback_info info) {
     g_handle = lanhub_create(&cfg);
     if (g_handle != nullptr) {
         lanhub_set_event_callback(g_handle, on_core_event, nullptr);
+        lanhub_set_video_callback(g_handle, on_core_video, nullptr);
     }
 
     napi_value ret = nullptr;
@@ -231,6 +298,71 @@ napi_value js_get_fp(napi_env env, napi_callback_info) {
     return ret;
 }
 
+napi_value js_set_video_callback(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_video_tsfn != nullptr) {
+        napi_release_threadsafe_function(g_video_tsfn, napi_tsfn_abort);
+        g_video_tsfn = nullptr;
+    }
+    if (argc > 0) {
+        napi_value res_name = nullptr;
+        napi_create_string_utf8(env, "LanHubVideo", NAPI_AUTO_LENGTH, &res_name);
+        napi_create_threadsafe_function(
+            env, args[0], nullptr, res_name, 4, 1, nullptr, nullptr, nullptr, call_js_video, &g_video_tsfn
+        );
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value js_remote_start(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string pid = argc > 0 ? get_string_arg(env, args[0]) : "";
+    int32_t max_fps = 15, max_w = 960, prefer_codec = 2;
+    if (argc > 1) napi_get_value_int32(env, args[1], &max_fps);
+    if (argc > 2) napi_get_value_int32(env, args[2], &max_w);
+    if (argc > 3) napi_get_value_int32(env, args[3], &prefer_codec);
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    bool ok = (g_handle != nullptr &&
+               lanhub_remote_request_start_codec(g_handle, pid.c_str(), max_fps, max_w, 2500, static_cast<uint8_t>(prefer_codec)) == 0);
+    napi_value ret = nullptr;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value js_remote_stop(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string pid = argc > 0 ? get_string_arg(env, args[0]) : "";
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_handle != nullptr) lanhub_remote_request_stop(g_handle, pid.c_str());
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value js_remote_send_input(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string pid = argc > 0 ? get_string_arg(env, args[0]) : "";
+    std::string json = argc > 1 ? get_string_arg(env, args[1]) : "";
+    std::lock_guard<std::mutex> lock(g_mutex);
+    bool ok = (g_handle != nullptr && lanhub_remote_send_input(g_handle, pid.c_str(), json.c_str()) == 0);
+    napi_value ret = nullptr;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
 extern "C" {
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
@@ -245,7 +377,11 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"unpair", nullptr, js_unpair, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendClipboardText", nullptr, js_send_clipboard_text, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendImageFile", nullptr, js_send_image_file, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"getFingerprintShort", nullptr, js_get_fp, nullptr, nullptr, nullptr, napi_default, nullptr}
+        {"getFingerprintShort", nullptr, js_get_fp, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setVideoCallback", nullptr, js_set_video_callback, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"remoteStart", nullptr, js_remote_start, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"remoteStop", nullptr, js_remote_stop, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"remoteSendInput", nullptr, js_remote_send_input, nullptr, nullptr, nullptr, napi_default, nullptr}
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

@@ -12,11 +12,12 @@ add_subdirectory(
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
+pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11 xtst)
 
 add_executable(lanhub
     src/main.cpp
 )
 
-target_include_directories(lanhub PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../cpp_core/src")
-target_link_libraries(lanhub PRIVATE lanhub_core PkgConfig::GTK3)
+target_include_directories(lanhub PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../cpp_core/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(lanhub PRIVATE lanhub_core PkgConfig::GTK3 PkgConfig::X11)
 target_compile_options(lanhub PRIVATE -Wall -Wextra)

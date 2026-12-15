@@ -136,6 +136,14 @@ LANHUB_API int32_t lanhub_remote_request_start(
     int32_t max_width,
     int32_t bitrate_kbps
 );
+LANHUB_API int32_t lanhub_remote_request_start_codec(
+    LanhubHandle* handle,
+    const char* peer_device_id,
+    int32_t max_fps,
+    int32_t max_width,
+    int32_t bitrate_kbps,
+    uint8_t prefer_codec
+);
 LANHUB_API int32_t lanhub_remote_request_stop(LanhubHandle* handle, const char* peer_device_id);
 LANHUB_API int32_t lanhub_remote_request_keyframe(LanhubHandle* handle, const char* peer_device_id);
 LANHUB_API int32_t lanhub_remote_send_video_frame(

@@ -6,6 +6,8 @@ import CoreVideo
 import VideoToolbox
 import ScreenCaptureKit
 import ApplicationServices
+import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - macOS Permissions Helper
 
@@ -246,7 +248,7 @@ final class MacInputInjector {
 // MARK: - macOS Screen Host (ScreenCaptureKit + VideoToolbox H.264 Annex-B)
 
 final class MacScreenHost: NSObject, SCStreamOutput, SCStreamDelegate {
-    typealias FrameCallback = (_ width: UInt16, _ height: UInt16, _ isKeyframe: Bool, _ annexB: Data) -> Void
+    typealias FrameCallback = (_ width: UInt16, _ height: UInt16, _ codec: UInt8, _ isKeyframe: Bool, _ payload: Data) -> Void
 
     private var stream: SCStream?
     private var compressionSession: VTCompressionSession?
@@ -254,12 +256,14 @@ final class MacScreenHost: NSObject, SCStreamOutput, SCStreamDelegate {
     private var onFrame: FrameCallback?
     private var targetWidth: Int = 1280
     private var targetHeight: Int = 720
+    private var useJpegMode = false
     private var pendingForceKeyframe = false
     private var active = false
 
-    func start(maxFps: Int, maxWidth: Int, bitrateKbps: Int, onFrame: @escaping FrameCallback, onError: @escaping (String) -> Void) {
+    func start(maxFps: Int, maxWidth: Int, bitrateKbps: Int, preferCodec: Int = 1, onFrame: @escaping FrameCallback, onError: @escaping (String) -> Void) {
         stop()
         self.onFrame = onFrame
+        self.useJpegMode = (preferCodec == 2)
         self.active = true
 
         Task {
@@ -277,9 +281,12 @@ final class MacScreenHost: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.targetWidth = w
                 self.targetHeight = h
 
-                guard self.setupEncoder(width: w, height: h, fps: max(10, min(60, maxFps)), bitrateKbps: max(500, bitrateKbps)) else {
-                    onError("VideoToolbox H.264 编码器初始化失败")
-                    return
+                let effectiveFps = self.useJpegMode ? min(15, max(8, maxFps)) : max(10, min(60, maxFps))
+                if !self.useJpegMode {
+                    guard self.setupEncoder(width: w, height: h, fps: effectiveFps, bitrateKbps: max(500, bitrateKbps)) else {
+                        onError("VideoToolbox H.264 编码器初始化失败")
+                        return
+                    }
                 }
 
                 let filter = SCContentFilter(display: display, excludingWindows: [])
@@ -287,7 +294,7 @@ final class MacScreenHost: NSObject, SCStreamOutput, SCStreamDelegate {
                 cfg.width = w
                 cfg.height = h
                 cfg.pixelFormat = kCVPixelFormatType_32BGRA
-                cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(10, min(60, maxFps))))
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(effectiveFps))
                 cfg.queueDepth = 3
                 cfg.showsCursor = true
 
@@ -354,9 +361,27 @@ final class MacScreenHost: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard active, type == .screen, let vt = compressionSession,
+        guard active, type == .screen,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
+        if useJpegMode {
+            var cgImg: CGImage?
+            if VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImg) == noErr,
+               let cgImg,
+               let cb = onFrame {
+                let data = NSMutableData()
+                if let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) {
+                    let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.65]
+                    CGImageDestinationAddImage(dest, cgImg, opts as CFDictionary)
+                    if CGImageDestinationFinalize(dest), data.length > 0 {
+                        cb(UInt16(targetWidth), UInt16(targetHeight), 2, true, data as Data)
+                    }
+                }
+            }
+            return
+        }
+
+        guard let vt = compressionSession else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         var props: CFDictionary?
         if pendingForceKeyframe {
@@ -414,7 +439,7 @@ final class MacScreenHost: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         if !annexB.isEmpty {
-            cb(UInt16(targetWidth), UInt16(targetHeight), isKeyframe, annexB)
+            cb(UInt16(targetWidth), UInt16(targetHeight), 1, isKeyframe, annexB)
         }
     }
 }

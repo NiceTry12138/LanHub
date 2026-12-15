@@ -15,6 +15,11 @@ internal static class LanHubNative
     public const int EVENT_TRANSFER_PROGRESS = 6;
     public const int EVENT_PAIR_INPUT_REQUIRED = 7;
     public const int EVENT_NOTIFICATIONS_RECEIVED = 8;
+    public const int EVENT_REMOTE_SESSION = 9;
+    public const int EVENT_REMOTE_INPUT = 10;
+
+    public const byte CODEC_H264_ANNEXB = 1;
+    public const byte CODEC_JPEG = 2;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct LanhubConfig
@@ -40,6 +45,18 @@ internal static class LanHubNative
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     public delegate void LanhubEventCallback(int eventType, IntPtr jsonPayload, IntPtr userData);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate void LanhubVideoCallback(
+        IntPtr peerDeviceId,
+        ushort width,
+        ushort height,
+        byte codec,
+        byte isKeyframe,
+        IntPtr data,
+        nuint len,
+        IntPtr userData
+    );
+
     private const string DllName = "lanhub_core.dll";
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -56,6 +73,40 @@ internal static class LanHubNative
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void lanhub_set_event_callback(IntPtr handle, LanhubEventCallback? cb, IntPtr userData);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void lanhub_set_video_callback(IntPtr handle, LanhubVideoCallback? cb, IntPtr userData);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int lanhub_remote_request_start_codec(
+        IntPtr handle,
+        IntPtr peerDeviceId,
+        int maxFps,
+        int maxWidth,
+        int bitrateKbps,
+        byte preferCodec
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int lanhub_remote_request_stop(IntPtr handle, IntPtr peerDeviceId);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int lanhub_remote_request_keyframe(IntPtr handle, IntPtr peerDeviceId);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int lanhub_remote_send_video_frame(
+        IntPtr handle,
+        IntPtr peerDeviceId,
+        ushort width,
+        ushort height,
+        byte codec,
+        byte isKeyframe,
+        byte[] data,
+        nuint len
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int lanhub_remote_send_input(IntPtr handle, IntPtr peerDeviceId, IntPtr inputJson);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void lanhub_trigger_scan(IntPtr handle);

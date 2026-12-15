@@ -126,6 +126,7 @@ private struct RemoteSessionPayload: Decodable {
     let max_fps: Int?
     let max_width: Int?
     let bitrate_kbps: Int?
+    let prefer_codec: Int?
 }
 
 struct RemoteControlTarget: Identifiable {
@@ -510,7 +511,7 @@ final class LanHubViewModel: ObservableObject {
         videoDecoder.decode(codec: codec, data: data)
     }
 
-    private func startHostingScreen(for peerId: String, peerName: String, maxFps: Int, maxWidth: Int, bitrateKbps: Int) {
+    private func startHostingScreen(for peerId: String, peerName: String, maxFps: Int, maxWidth: Int, bitrateKbps: Int, preferCodec: Int) {
         guard allowUnattendedRemote else {
             appendLog(level: "warn", message: "Remote control request ignored (disabled by local toggle)")
             return
@@ -525,16 +526,17 @@ final class LanHubViewModel: ObservableObject {
             maxFps: maxFps,
             maxWidth: maxWidth,
             bitrateKbps: bitrateKbps,
-            onFrame: { w, h, isKey, annexB in
+            preferCodec: preferCodec,
+            onFrame: { w, h, codec, isKey, payload in
                 guard let ch = coreHandle else { return }
                 peerId.withCString { pidPtr in
-                    annexB.withUnsafeBytes { raw in
+                    payload.withUnsafeBytes { raw in
                         if let base = raw.bindMemory(to: UInt8.self).baseAddress {
                             _ = lanhub_remote_send_video_frame(
                                 ch, pidPtr, w, h,
-                                UInt8(LANHUB_CODEC_H264_ANNEXB.rawValue),
+                                codec,
                                 isKey ? 1 : 0,
-                                base, annexB.count
+                                base, payload.count
                             )
                         }
                     }
@@ -725,7 +727,8 @@ final class LanHubViewModel: ObservableObject {
                         peerName: req.peer_name,
                         maxFps: req.max_fps ?? 25,
                         maxWidth: req.max_width ?? 1280,
-                        bitrateKbps: req.bitrate_kbps ?? 3000
+                        bitrateKbps: req.bitrate_kbps ?? 3000,
+                        preferCodec: req.prefer_codec ?? 1
                     )
                 } else if req.action == "stop" {
                     if activeHostPeerId == req.peer_id {

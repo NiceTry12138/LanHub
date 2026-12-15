@@ -19,6 +19,7 @@ public sealed class PeerRow
 {
     public string DeviceId { get; set; } = "";
     public string DeviceName { get; set; } = "";
+    public string Os { get; set; } = "";
     public string StatusBadge { get; set; } = "";
     public string EndpointLine { get; set; } = "";
     public string MetricsLine { get; set; } = "";
@@ -57,7 +58,13 @@ public partial class MainWindow : Window
 {
     private IntPtr _handle = IntPtr.Zero;
     private LanHubNative.LanhubEventCallback? _callbackPin;
+    private LanHubNative.LanhubVideoCallback? _videoCallbackPin;
     private readonly WindowsMetricsCollector _metrics = new();
+    private readonly WindowsRemoteToastWindow _remoteToast = new();
+    private readonly WindowsInputInjector _inputInjector = new();
+    private readonly WindowsScreenHost _screenHost = new();
+    private string? _activeHostPeerId;
+    private WindowsRemoteViewerWindow? _viewerWindow;
     private readonly DispatcherTimer _metricsTimer = new();
     private readonly DispatcherTimer _clipTimer = new();
     private readonly StringBuilder _logBuilder = new();
@@ -125,7 +132,9 @@ public partial class MainWindow : Window
         LocalDeviceTitle.Text = $"{machineName}  (ID: {(devId.Length >= 8 ? devId[..8] : devId)} · FP: {fp})";
 
         _callbackPin = OnCoreEvent;
+        _videoCallbackPin = OnCoreVideo;
         LanHubNative.lanhub_set_event_callback(_handle, _callbackPin, IntPtr.Zero);
+        LanHubNative.lanhub_set_video_callback(_handle, _videoCallbackPin, IntPtr.Zero);
         LanHubNative.lanhub_start(_handle);
 
         _metricsTimer.Interval = TimeSpan.FromSeconds(2);
@@ -140,10 +149,14 @@ public partial class MainWindow : Window
 
     private void ShutdownEngine()
     {
+        StopHostingScreen();
+        try { _viewerWindow?.Close(); } catch { }
+        _viewerWindow = null;
         _metricsTimer.Stop();
         _clipTimer.Stop();
         if (_handle != IntPtr.Zero)
         {
+            LanHubNative.lanhub_set_video_callback(_handle, null, IntPtr.Zero);
             LanHubNative.lanhub_set_event_callback(_handle, null, IntPtr.Zero);
             LanHubNative.lanhub_stop(_handle);
             LanHubNative.lanhub_destroy(_handle);
@@ -269,6 +282,15 @@ public partial class MainWindow : Window
                 case LanHubNative.EVENT_NOTIFICATIONS_RECEIVED:
                     HandleNotificationsReceived(root);
                     break;
+                case LanHubNative.EVENT_REMOTE_SESSION:
+                    HandleRemoteSessionEvent(root);
+                    break;
+                case LanHubNative.EVENT_REMOTE_INPUT:
+                    if (AllowUnattendedRemoteCheck.IsChecked == true && !string.IsNullOrEmpty(_activeHostPeerId))
+                    {
+                        _inputInjector.HandleInputJson(json);
+                    }
+                    break;
             }
         }
         catch (Exception ex)
@@ -298,6 +320,7 @@ public partial class MainWindow : Window
             {
                 DeviceId = p.GetProperty("device_id").GetString() ?? "",
                 DeviceName = p.GetProperty("device_name").GetString() ?? "Unknown",
+                Os = p.GetProperty("os").GetString() ?? "",
                 Paired = paired,
                 Connected = connected,
                 StatusBadge = paired && connected ? "已加密连接" : (paired ? "已配对 · 重连中" : "未配对"),
@@ -525,6 +548,115 @@ public partial class MainWindow : Window
     {
         if (_handle == IntPtr.Zero || sender is not System.Windows.Controls.Button b || b.Tag is not string peerId) return;
         LanHubNative.CallWithUtf8(peerId, ptr => LanHubNative.lanhub_start_pair(_handle, ptr));
+    }
+
+    private void OnRemoteControlPeerClick(object sender, RoutedEventArgs e)
+    {
+        if (_handle == IntPtr.Zero || sender is not System.Windows.Controls.Button b || b.Tag is not PeerRow peer) return;
+        StartControllingPeer(peer);
+    }
+
+    private void OnCoreVideo(IntPtr peerDeviceId, ushort width, ushort height, byte codec, byte isKeyframe, IntPtr data, nuint len, IntPtr userData)
+    {
+        var viewer = _viewerWindow;
+        if (viewer == null || data == IntPtr.Zero || len == 0 || codec != LanHubNative.CODEC_JPEG) return;
+        string pid = Marshal.PtrToStringUTF8(peerDeviceId) ?? "";
+        if (!string.Equals(pid, viewer.PeerId, StringComparison.Ordinal)) return;
+        var buf = new byte[(int)len];
+        Marshal.Copy(data, buf, 0, buf.Length);
+        viewer.UpdateJpegFrame(buf);
+    }
+
+    private void HandleRemoteSessionEvent(JsonElement root)
+    {
+        string action = root.TryGetProperty("action", out var a) ? a.GetString() ?? "" : "";
+        string peerId = root.TryGetProperty("peer_id", out var pid) ? pid.GetString() ?? "" : "";
+        string peerName = root.TryGetProperty("peer_name", out var pn) ? pn.GetString() ?? "对端" : "对端";
+        int maxFps = root.TryGetProperty("max_fps", out var fps) ? fps.GetInt32() : 15;
+        int maxWidth = root.TryGetProperty("max_width", out var mw) ? mw.GetInt32() : 1280;
+
+        if (action == "start")
+        {
+            if (AllowUnattendedRemoteCheck.IsChecked != true)
+            {
+                AppendLog("WARN", $"Remote start from {peerName} ignored (disabled by checkbox)");
+                return;
+            }
+            _activeHostPeerId = peerId;
+            _remoteToast.Show($"正在被 {peerName} 远程控制");
+            ShowBanner($"正在被 {peerName} 远程控制");
+            IntPtr h = _handle;
+            _screenHost.Start(maxFps, maxWidth, (w, ht, jpeg) =>
+            {
+                if (h == IntPtr.Zero) return;
+                LanHubNative.CallWithUtf8(peerId, ptr =>
+                    LanHubNative.lanhub_remote_send_video_frame(h, ptr, w, ht, LanHubNative.CODEC_JPEG, 1, jpeg, (nuint)jpeg.Length)
+                );
+            });
+        }
+        else if (action == "stop")
+        {
+            if (_activeHostPeerId == peerId)
+            {
+                StopHostingScreen();
+                ShowBanner($"{peerName} 已断开远程控制");
+            }
+            if (_viewerWindow != null && _viewerWindow.PeerId == peerId)
+            {
+                var w = _viewerWindow;
+                _viewerWindow = null;
+                try { w.Close(); } catch { }
+            }
+        }
+    }
+
+    private void StopHostingScreen()
+    {
+        _screenHost.Stop();
+        _activeHostPeerId = null;
+        _remoteToast.Hide();
+    }
+
+    private void StartControllingPeer(PeerRow peer)
+    {
+        if (_handle == IntPtr.Zero) return;
+        try { _viewerWindow?.Close(); } catch { }
+
+        string peerId = peer.DeviceId;
+        var win = new WindowsRemoteViewerWindow(
+            peerId: peerId,
+            peerName: peer.DeviceName,
+            peerOs: peer.Os,
+            onPointer: (action, nx, ny, dx, dy) => SendRemoteInputJson(peerId, JsonSerializer.Serialize(new { kind = "pointer", action, nx, ny, dx, dy })),
+            onKey: key => SendRemoteInputJson(peerId, JsonSerializer.Serialize(new { kind = "key", action = "press", key })),
+            onText: text => SendRemoteInputJson(peerId, JsonSerializer.Serialize(new { kind = "key", action = "text", text })),
+            onSystem: action => SendRemoteInputJson(peerId, JsonSerializer.Serialize(new { kind = "system", action })),
+            onDisconnect: () =>
+            {
+                if (_handle != IntPtr.Zero)
+                {
+                    LanHubNative.CallWithUtf8(peerId, ptr => LanHubNative.lanhub_remote_request_stop(_handle, ptr));
+                }
+                if (_viewerWindow?.PeerId == peerId) _viewerWindow = null;
+            }
+        )
+        {
+            Owner = this
+        };
+        _viewerWindow = win;
+        win.Show();
+        LanHubNative.CallWithUtf8(peerId, ptr =>
+            LanHubNative.lanhub_remote_request_start_codec(_handle, ptr, 15, 1280, 3000, LanHubNative.CODEC_JPEG)
+        );
+    }
+
+    private void SendRemoteInputJson(string peerId, string inputJson)
+    {
+        if (_handle == IntPtr.Zero) return;
+        IntPtr pPtr = Marshal.StringToCoTaskMemUTF8(peerId);
+        IntPtr jPtr = Marshal.StringToCoTaskMemUTF8(inputJson);
+        try { LanHubNative.lanhub_remote_send_input(_handle, pPtr, jPtr); }
+        finally { Marshal.FreeCoTaskMem(pPtr); Marshal.FreeCoTaskMem(jPtr); }
     }
 
     private void OnUnpairPeerClick(object sender, RoutedEventArgs e)

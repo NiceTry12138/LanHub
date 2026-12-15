@@ -125,9 +125,12 @@ final class LanHubIOSViewModel: ObservableObject {
     @Published var transfers: [IOSTransferItem] = []
     @Published var remoteNotifications: [String: [IOSRemoteNotification]] = [:]
     @Published var logs: [IOSLogEntry] = []
+    @Published var remoteTarget: IOSRemoteTarget?
+    @Published var remoteFrameImage: UIImage?
 
     private var handle: OpaquePointer?
     private let metricsCollector = IOSSystemMetricsCollector()
+    nonisolated private let videoDecoder = IOSRemoteDecoder()
     private var timer: Timer?
     private let timeFmt: DateFormatter = {
         let f = DateFormatter()
@@ -144,6 +147,7 @@ final class LanHubIOSViewModel: ObservableObject {
     deinit {
         timer?.invalidate()
         if let h = handle {
+            lanhub_set_video_callback(h, nil, nil)
             lanhub_set_event_callback(h, nil, nil)
             lanhub_stop(h)
             lanhub_destroy(h)
@@ -178,6 +182,16 @@ final class LanHubIOSViewModel: ObservableObject {
             let vm = Unmanaged<LanHubIOSViewModel>.fromOpaque(userData).takeUnretainedValue()
             DispatchQueue.main.async { vm.handleEvent(type: eventType, json: json) }
         }, ud)
+
+        videoDecoder.onDecodedImage = { [weak self] img in
+            self?.remoteFrameImage = img
+        }
+        lanhub_set_video_callback(h, { _, _, _, codec, _, dataPtr, len, userData in
+            guard let userData, let dataPtr, len > 0 else { return }
+            let data = Data(bytes: dataPtr, count: len)
+            let vm = Unmanaged<LanHubIOSViewModel>.fromOpaque(userData).takeUnretainedValue()
+            vm.handleIncomingVideoFrame(codec: codec, data: data)
+        }, ud)
     }
 
     func onForeground() {
@@ -189,6 +203,7 @@ final class LanHubIOSViewModel: ObservableObject {
     }
 
     func onBackground() {
+        stopControlling()
         timer?.invalidate()
         timer = nil
         guard let h = handle, isRunning else { return }
@@ -294,6 +309,60 @@ final class LanHubIOSViewModel: ObservableObject {
         showBanner("已复制全部日志")
     }
 
+    // MARK: - Remote Control (Viewer)
+
+    func startControlling(peer: IOSPeerDevice) {
+        guard let h = handle else { return }
+        videoDecoder.reset()
+        remoteFrameImage = nil
+        remoteTarget = IOSRemoteTarget(peerId: peer.device_id, peerName: peer.device_name, peerOs: peer.os)
+        peer.device_id.withCString { ptr in
+            _ = lanhub_remote_request_start(h, ptr, 25, 1280, 3000)
+        }
+    }
+
+    func stopControlling() {
+        guard let h = handle, let target = remoteTarget else { return }
+        target.peerId.withCString { ptr in
+            _ = lanhub_remote_request_stop(h, ptr)
+        }
+        remoteTarget = nil
+        remoteFrameImage = nil
+        videoDecoder.reset()
+    }
+
+    func sendRemotePointer(action: String, nx: Double, ny: Double, dx: Double = 0, dy: Double = 0) {
+        sendRemoteInputDict(["kind": "pointer", "action": action, "nx": nx, "ny": ny, "dx": dx, "dy": dy])
+    }
+
+    func sendRemoteKey(_ key: String) {
+        sendRemoteInputDict(["kind": "key", "action": "press", "key": key])
+    }
+
+    func sendRemoteText(_ text: String) {
+        guard !text.isEmpty else { return }
+        sendRemoteInputDict(["kind": "key", "action": "text", "text": text])
+    }
+
+    func sendRemoteSystem(_ action: String) {
+        sendRemoteInputDict(["kind": "system", "action": action])
+    }
+
+    private func sendRemoteInputDict(_ dict: [String: Any]) {
+        guard let h = handle, let target = remoteTarget,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let json = String(data: data, encoding: .utf8) else { return }
+        target.peerId.withCString { pPtr in
+            json.withCString { jPtr in
+                _ = lanhub_remote_send_input(h, pPtr, jPtr)
+            }
+        }
+    }
+
+    nonisolated private func handleIncomingVideoFrame(codec: UInt8, data: Data) {
+        videoDecoder.decode(codec: codec, data: data)
+    }
+
     private func startMetricsTimer() {
         sampleMetrics()
         timer?.invalidate()
@@ -370,6 +439,15 @@ final class LanHubIOSViewModel: ObservableObject {
                let itemsData = env.items_json.data(using: .utf8),
                let items = try? JSONDecoder().decode([IOSRemoteNotification].self, from: itemsData) {
                 remoteNotifications[env.peer_name] = items
+            }
+        case LANHUB_EVENT_REMOTE_SESSION:
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let action = obj["action"] as? String, action == "stop",
+               let pid = obj["peer_id"] as? String,
+               remoteTarget?.peerId == pid {
+                remoteTarget = nil
+                remoteFrameImage = nil
+                videoDecoder.reset()
             }
         default:
             break

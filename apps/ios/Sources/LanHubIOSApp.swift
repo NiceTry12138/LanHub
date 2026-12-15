@@ -51,6 +51,9 @@ struct IOSRootView: View {
                     .tabItem { Label("日志", systemImage: "terminal") }
             }
         }
+        .fullScreenCover(item: $vm.remoteTarget) { target in
+            IOSRemoteViewerSheet(vm: vm, target: target)
+        }
         .sheet(item: $vm.pinDisplay) { state in
             VStack(spacing: 16) {
                 Text("配对请求").font(.title2.bold())
@@ -120,9 +123,13 @@ struct IOSRootView: View {
                                 let notif = peer.unread_notifications >= 0 ? "\(peer.unread_notifications)" : "--"
                                 Text("电量: \(bat) | ↓\(formatBytesPerSec(peer.net_rx_bps)) ↑\(formatBytesPerSec(peer.net_tx_bps)) | 消息: \(notif)")
                                     .font(.caption)
-                                HStack {
+                                HStack(spacing: 8) {
                                     Spacer()
                                     if peer.paired {
+                                        Button("远程控制") { vm.startControlling(peer: peer) }
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.small)
+                                            .disabled(!peer.connected)
                                         Button("取消配对", role: .destructive) { vm.unpair(peerId: peer.device_id) }
                                             .buttonStyle(.bordered)
                                             .controlSize(.small)

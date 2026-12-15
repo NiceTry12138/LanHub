@@ -3,6 +3,7 @@ import { batteryInfo, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
+import { image } from '@kit.ImageKit';
 
 interface PeerItem {
   device_id: string;
@@ -79,6 +80,37 @@ interface TransferRecord {
   savedPath: string;
 }
 
+interface RemoteSessionPayload {
+  action?: string;
+  peer_id?: string;
+}
+
+interface PointerInputMsg {
+  kind: string;
+  action: string;
+  nx: number;
+  ny: number;
+  dx: number;
+  dy: number;
+}
+
+interface KeyInputMsg {
+  kind: string;
+  action: string;
+  key: string;
+}
+
+interface TextInputMsg {
+  kind: string;
+  action: string;
+  text: string;
+}
+
+interface SystemInputMsg {
+  kind: string;
+  action: string;
+}
+
 @Entry
 @Component
 struct Index {
@@ -99,6 +131,19 @@ struct Index {
   @State pinInputValue: string = '';
   @State pinError: string = '';
 
+  @State remotePeerId: string = '';
+  @State remotePeerName: string = '';
+  @State remotePeerOs: string = '';
+  @State remotePixelMap: image.PixelMap | null = null;
+  @State remoteRightClick: boolean = false;
+  @State remoteShowKb: boolean = false;
+  @State remoteTextInput: string = '';
+
+  private canvasW: number = 1;
+  private canvasH: number = 1;
+  private frameW: number = 0;
+  private frameH: number = 0;
+  private decodingFrame: boolean = false;
   private timerId: number = -1;
 
   aboutToAppear(): void {
@@ -109,6 +154,9 @@ struct Index {
     lanhub.init(devName, dataDir, (eventType: number, json: string) => {
       this.handleCoreEvent(eventType, json);
     });
+    lanhub.setVideoCallback((peerId: string, width: number, height: number, codec: number, data: ArrayBuffer) => {
+      this.handleVideoFrame(peerId, width, height, codec, data);
+    });
     this.fpShort = lanhub.getFingerprintShort();
     lanhub.start();
     this.refreshMetrics();
@@ -118,6 +166,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.stopRemoteControl();
     if (this.timerId >= 0) {
       clearInterval(this.timerId);
       this.timerId = -1;
@@ -201,9 +250,134 @@ struct Index {
         } else {
           this.transfers = [rec].concat(this.transfers);
         }
+      } else if (eventType === 9) {
+        const rs = JSON.parse(json) as RemoteSessionPayload;
+        if (rs.action === 'stop' && rs.peer_id === this.remotePeerId) {
+          this.stopRemoteControl();
+        }
       }
     } catch {
       // ignore malformed JSON
+    }
+  }
+
+  private startRemoteControl(p: PeerItem): void {
+    this.remotePeerId = p.device_id;
+    this.remotePeerName = p.device_name;
+    this.remotePeerOs = p.os;
+    this.remoteRightClick = false;
+    this.remoteShowKb = false;
+    this.remoteTextInput = '';
+    this.frameW = 0;
+    this.frameH = 0;
+    if (this.remotePixelMap !== null) {
+      this.remotePixelMap.release();
+      this.remotePixelMap = null;
+    }
+    lanhub.remoteStart(p.device_id, 15, 960, 2);
+  }
+
+  private stopRemoteControl(): void {
+    if (this.remotePeerId.length > 0) {
+      lanhub.remoteStop(this.remotePeerId);
+    }
+    this.remotePeerId = '';
+    this.remotePeerName = '';
+    this.remotePeerOs = '';
+    if (this.remotePixelMap !== null) {
+      this.remotePixelMap.release();
+      this.remotePixelMap = null;
+    }
+  }
+
+  private handleVideoFrame(peerId: string, width: number, height: number, codec: number, data: ArrayBuffer): void {
+    if (peerId !== this.remotePeerId || codec !== 2 || this.decodingFrame) {
+      return;
+    }
+    this.frameW = width;
+    this.frameH = height;
+    this.decodingFrame = true;
+    try {
+      const src: image.ImageSource = image.createImageSource(data);
+      src.createPixelMap().then((pm: image.PixelMap) => {
+        const prev: image.PixelMap | null = this.remotePixelMap;
+        this.remotePixelMap = pm;
+        if (prev !== null) {
+          prev.release();
+        }
+        src.release();
+        this.decodingFrame = false;
+      }).catch(() => {
+        src.release();
+        this.decodingFrame = false;
+      });
+    } catch {
+      this.decodingFrame = false;
+    }
+  }
+
+  private sendRemotePointer(action: string, nx: number, ny: number, dx: number, dy: number): void {
+    if (this.remotePeerId.length === 0) return;
+    const msg: PointerInputMsg = {
+      kind: 'pointer',
+      action: action,
+      nx: nx,
+      ny: ny,
+      dx: dx,
+      dy: dy
+    };
+    lanhub.remoteSendInput(this.remotePeerId, JSON.stringify(msg));
+  }
+
+  private sendRemoteKey(key: string): void {
+    if (this.remotePeerId.length === 0) return;
+    const msg: KeyInputMsg = { kind: 'key', action: 'press', key: key };
+    lanhub.remoteSendInput(this.remotePeerId, JSON.stringify(msg));
+  }
+
+  private sendRemoteText(text: string): void {
+    if (this.remotePeerId.length === 0 || text.length === 0) return;
+    const msg: TextInputMsg = { kind: 'key', action: 'text', text: text };
+    lanhub.remoteSendInput(this.remotePeerId, JSON.stringify(msg));
+  }
+
+  private sendRemoteSystem(action: string): void {
+    if (this.remotePeerId.length === 0) return;
+    const msg: SystemInputMsg = { kind: 'system', action: action };
+    lanhub.remoteSendInput(this.remotePeerId, JSON.stringify(msg));
+  }
+
+  private handleCanvasTouch(ev: TouchEvent): void {
+    if (ev.touches.length === 0 || this.canvasW <= 1 || this.canvasH <= 1) return;
+    const tx: number = ev.touches[0].x;
+    const ty: number = ev.touches[0].y;
+    let drawX: number = 0;
+    let drawY: number = 0;
+    let drawW: number = this.canvasW;
+    let drawH: number = this.canvasH;
+    if (this.frameW > 0 && this.frameH > 0) {
+      const scale: number = Math.min(this.canvasW / this.frameW, this.canvasH / this.frameH);
+      drawW = this.frameW * scale;
+      drawH = this.frameH * scale;
+      drawX = (this.canvasW - drawW) / 2;
+      drawY = (this.canvasH - drawH) / 2;
+    }
+    const nx: number = Math.max(0, Math.min(1, (tx - drawX) / Math.max(1, drawW)));
+    const ny: number = Math.max(0, Math.min(1, (ty - drawY) / Math.max(1, drawH)));
+    if (ev.type === TouchType.Down) {
+      if (this.remoteRightClick) {
+        this.sendRemotePointer('right_click', nx, ny, 0, 0);
+      } else {
+        this.sendRemotePointer('down', nx, ny, 0, 0);
+      }
+    } else if (ev.type === TouchType.Move) {
+      if (!this.remoteRightClick) {
+        this.sendRemotePointer('move', nx, ny, 0, 0);
+      }
+    } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
+      if (!this.remoteRightClick) {
+        this.sendRemotePointer('up', nx, ny, 0, 0);
+      }
     }
   }
 
@@ -261,6 +435,78 @@ struct Index {
 
   build() {
     Column() {
+      if (this.remotePeerId.length > 0) {
+        Column() {
+        Row({ space: 6 }) {
+          Text(`远控: ${this.remotePeerName}`).fontSize(14).fontColor('#FFFFFF').fontWeight(FontWeight.Medium)
+          Blank()
+          Button(this.remoteRightClick ? '右键:开' : '左键').height(28).fontSize(12).onClick(() => {
+            this.remoteRightClick = !this.remoteRightClick;
+          })
+          Button('键盘').height(28).fontSize(12).onClick(() => {
+            this.remoteShowKb = !this.remoteShowKb;
+          })
+          Button('断开').height(28).fontSize(12).backgroundColor('#DC2626').onClick(() => {
+            this.stopRemoteControl();
+          })
+        }.width('100%').padding({ left: 10, right: 10, top: 6, bottom: 6 }).backgroundColor('#111827')
+
+        Stack() {
+          if (this.remotePixelMap !== null) {
+            Image(this.remotePixelMap)
+              .width('100%')
+              .height('100%')
+              .objectFit(ImageFit.Contain)
+          } else {
+            Text(`正在等待 ${this.remotePeerName} 推送画面...`).fontSize(14).fontColor('#D1D5DB')
+          }
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .backgroundColor('#000000')
+        .onAreaChange((_: Area, newValue: Area) => {
+          this.canvasW = Number(newValue.width);
+          this.canvasH = Number(newValue.height);
+        })
+        .onTouch((ev: TouchEvent) => {
+          this.handleCanvasTouch(ev);
+        })
+
+        if (this.remoteShowKb) {
+          Column({ space: 8 }) {
+            Row({ space: 6 }) {
+              TextInput({ placeholder: '输入中文或英文发送...', text: this.remoteTextInput })
+                .layoutWeight(1)
+                .backgroundColor('#FFFFFF')
+                .onChange((v: string) => { this.remoteTextInput = v; })
+              Button('发送').height(34).onClick(() => {
+                if (this.remoteTextInput.length > 0) {
+                  this.sendRemoteText(this.remoteTextInput);
+                  this.remoteTextInput = '';
+                }
+              })
+            }.width('100%')
+
+            Row({ space: 6 }) {
+              Button('回车').height(30).fontSize(12).onClick(() => { this.sendRemoteKey('enter'); })
+              Button('退格').height(30).fontSize(12).onClick(() => { this.sendRemoteKey('backspace'); })
+              Button('Esc').height(30).fontSize(12).onClick(() => { this.sendRemoteKey('escape'); })
+              Button('上滚').height(30).fontSize(12).onClick(() => { this.sendRemotePointer('scroll', 0.5, 0.5, 0, 120); })
+              Button('下滚').height(30).fontSize(12).onClick(() => { this.sendRemotePointer('scroll', 0.5, 0.5, 0, -120); })
+            }.width('100%').justifyContent(FlexAlign.SpaceEvenly)
+
+            if (this.remotePeerOs.toLowerCase() === 'android') {
+              Row({ space: 8 }) {
+                Button('返回').height(30).fontSize(12).onClick(() => { this.sendRemoteSystem('back'); })
+                Button('Home').height(30).fontSize(12).onClick(() => { this.sendRemoteSystem('home'); })
+                Button('多任务').height(30).fontSize(12).onClick(() => { this.sendRemoteSystem('recents'); })
+              }.width('100%').justifyContent(FlexAlign.SpaceEvenly)
+            }
+          }.width('100%').padding(10).backgroundColor('#1F2937')
+        }
+      }.width('100%').height('100%').backgroundColor('#000000')
+    } else {
+      Column() {
       Row() {
         Column() {
           Text('LanHub HarmonyOS').fontSize(18).fontWeight(FontWeight.Bold)
@@ -325,7 +571,10 @@ struct Index {
                   Row({ space: 8 }) {
                     Blank()
                     if (p.paired) {
-                      Button('发图').height(30).onClick(() => {
+                      Button('远程控制').height(30).enabled(p.connected).onClick(() => {
+                        this.startRemoteControl(p);
+                      })
+                      Button('发图').height(30).enabled(p.connected).onClick(() => {
                         this.pickAndSendImages(p.device_id);
                       })
                       Button('取消配对').height(30).onClick(() => {
@@ -389,6 +638,8 @@ struct Index {
           }.padding(12).width('100%').height('100%')
         }.tabBar('日志')
       }.layoutWeight(1)
+      }.width('100%').height('100%')
+      }
     }.width('100%').height('100%')
   }
 }
