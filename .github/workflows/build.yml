@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest, windows-latest ]
+        os: [ ubuntu-latest, windows-latest ]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -142,6 +142,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Run C++ Core Unit Tests (macOS)
+        run: |
+          cmake -S cpp_core -B build_core -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_core --parallel
+          ctest --test-dir build_core --output-on-failure
 
       - name: Build Release Binary
         run: swift build -c release
