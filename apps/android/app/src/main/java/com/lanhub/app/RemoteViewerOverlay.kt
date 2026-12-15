@@ -41,7 +41,9 @@ fun RemoteViewerOverlay(
     peer: PeerDevice,
     videoWidth: Int,
     videoHeight: Int,
+    isLandscape: Boolean,
     decoder: AndroidH264SurfaceDecoder,
+    onToggleLandscape: () -> Unit,
     onRequestKeyframe: () -> Unit,
     onPointer: (action: String, nx: Double, ny: Double, dx: Double, dy: Double) -> Unit,
     onSendKey: (String) -> Unit,
@@ -73,19 +75,29 @@ fun RemoteViewerOverlay(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color(0xFF111827))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .padding(horizontal = 8.dp, vertical = if (isLandscape) 2.dp else 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
                     text = "远控: ${peer.deviceName}",
                     color = Color.White,
-                    style = MaterialTheme.typography.titleSmall
+                    style = MaterialTheme.typography.labelLarge
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    TextButton(
+                        onClick = onToggleLandscape,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) {
+                        Text(
+                            if (isLandscape) "切竖屏" else "切横屏",
+                            color = Color(0xFF60A5FA),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
                     TextButton(
                         onClick = { rightClickMode = !rightClickMode },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                     ) {
                         Text(
                             if (rightClickMode) "右键:开" else "左键",
@@ -95,20 +107,20 @@ fun RemoteViewerOverlay(
                     }
                     TextButton(
                         onClick = { showKeyboardBar = !showKeyboardBar },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                     ) {
                         Text("键盘", color = Color.White, style = MaterialTheme.typography.labelMedium)
                     }
                     TextButton(
                         onClick = onClose,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                     ) {
                         Text("断开", color = Color(0xFFF87171), style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
 
-            // Remote H.264 Video Canvas (Aspect-Fit + Accurate Normalized Touch Mapping)
+            // Remote H.264 Video Canvas (Aspect-Fit + Accurate Normalized Touch + 2-Finger Scroll)
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
@@ -128,6 +140,8 @@ fun RemoteViewerOverlay(
                 AndroidView(
                     factory = { ctx ->
                         SurfaceView(ctx).apply {
+                            isClickable = true
+                            isFocusable = true
                             holder.addCallback(object : SurfaceHolder.Callback {
                                 override fun surfaceCreated(holder: SurfaceHolder) {
                                     decoder.attachSurface(holder.surface)
@@ -142,34 +156,71 @@ fun RemoteViewerOverlay(
                                     decoder.detachSurface()
                                 }
                             })
+                            var twoFingerActive = false
+                            var lastTwoFingerX = 0f
+                            var lastTwoFingerY = 0f
+                            var singleFingerActive = false
                             setOnTouchListener { v, event ->
                                 val w = v.width.toDouble().coerceAtLeast(1.0)
                                 val h = v.height.toDouble().coerceAtLeast(1.0)
                                 val nx = (event.x.toDouble() / w).coerceIn(0.0, 1.0)
                                 val ny = (event.y.toDouble() / h).coerceIn(0.0, 1.0)
                                 val isRight = currentRightClick
+
+                                // Two-finger scroll gesture for remote desktop
+                                if (event.pointerCount >= 2) {
+                                    val midX = (event.getX(0) + event.getX(1)) / 2f
+                                    val midY = (event.getY(0) + event.getY(1)) / 2f
+                                    if (!twoFingerActive) {
+                                        if (singleFingerActive) {
+                                            singleFingerActive = false
+                                            currentOnPointer("up", nx, ny, 0.0, 0.0)
+                                        }
+                                        twoFingerActive = true
+                                        lastTwoFingerX = midX
+                                        lastTwoFingerY = midY
+                                    } else if (event.actionMasked == MotionEvent.ACTION_MOVE) {
+                                        val dx = (midX - lastTwoFingerX).toDouble() * 1.6
+                                        val dy = (midY - lastTwoFingerY).toDouble() * 1.6
+                                        if (kotlin.math.abs(dx) >= 2.0 || kotlin.math.abs(dy) >= 2.0) {
+                                            val mnx = (midX.toDouble() / w).coerceIn(0.0, 1.0)
+                                            val mny = (midY.toDouble() / h).coerceIn(0.0, 1.0)
+                                            currentOnPointer("scroll", mnx, mny, dx, dy)
+                                            lastTwoFingerX = midX
+                                            lastTwoFingerY = midY
+                                        }
+                                    }
+                                    return@setOnTouchListener true
+                                }
+
                                 when (event.actionMasked) {
                                     MotionEvent.ACTION_DOWN -> {
+                                        twoFingerActive = false
                                         if (isRight) {
+                                            singleFingerActive = false
                                             currentOnPointer("right_click", nx, ny, 0.0, 0.0)
                                         } else {
+                                            singleFingerActive = true
                                             currentOnPointer("down", nx, ny, 0.0, 0.0)
                                         }
                                         true
                                     }
                                     MotionEvent.ACTION_MOVE -> {
-                                        if (!isRight) {
+                                        if (!twoFingerActive && singleFingerActive && !isRight) {
                                             currentOnPointer("move", nx, ny, 0.0, 0.0)
                                         }
                                         true
                                     }
                                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                        if (!isRight) {
+                                        if (!twoFingerActive && singleFingerActive && !isRight) {
+                                            singleFingerActive = false
                                             currentOnPointer("up", nx, ny, 0.0, 0.0)
                                         }
+                                        twoFingerActive = false
+                                        singleFingerActive = false
                                         true
                                     }
-                                    else -> false
+                                    else -> true
                                 }
                             }
                         }

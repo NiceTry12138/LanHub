@@ -573,6 +573,7 @@ final class LanHubViewModel: ObservableObject {
     }
 
     private func sampleMetrics() {
+        refreshRemotePermissions()
         let m = metricsCollector.sample()
         localMetrics = m
         guard let h = handle else { return }
@@ -741,7 +742,14 @@ final class LanHubViewModel: ObservableObject {
             }
         case LANHUB_EVENT_REMOTE_INPUT:
             if allowUnattendedRemote && activeHostPeerId != nil {
-                inputInjector.handleInputJson(json)
+                if !inputInjector.handleInputJson(json) {
+                    refreshRemotePermissions()
+                    let warn = "收到远控操作，但辅助功能权限未生效：请在 系统设置→隐私与安全性→辅助功能 中重新开关 LanHub"
+                    if statusBanner != warn {
+                        showBanner(warn)
+                        appendLog(level: "warn", message: warn)
+                    }
+                }
             }
         default:
             break

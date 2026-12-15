@@ -28,6 +28,7 @@ class LanHubAccessibilityService : AccessibilityService() {
     private var downX: Float = -1f
     private var downY: Float = -1f
     private var hasDown: Boolean = false
+    private var lastScrollAtMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -89,10 +90,26 @@ class LanHubAccessibilityService : AccessibilityService() {
                         "click" -> dispatchTap(x, y)
                         "right_click" -> performGlobalAction(GLOBAL_ACTION_BACK)
                         "scroll" -> {
+                            val now = System.currentTimeMillis()
+                            if (now - lastScrollAtMs < 180L) return
+                            lastScrollAtMs = now
+                            val dx = obj.optDouble("dx", 0.0).toFloat()
                             val dy = obj.optDouble("dy", 0.0).toFloat()
-                            val delta = (dy * 12f).coerceIn(-450f, 450f)
-                            val endY = (y + delta).coerceIn(20f, screenH - 20f)
-                            dispatchSwipe(x, y, x, endY, 180L)
+                            if (kotlin.math.abs(dy) >= kotlin.math.abs(dx)) {
+                                val dir = if (dy >= 0f) 1f else -1f
+                                val mag = (kotlin.math.abs(dy) * 8f).coerceIn(screenH * 0.25f, screenH * 0.55f)
+                                val startY = if (dir > 0f) (screenH * 0.35f) else (screenH * 0.65f)
+                                val endY = (startY + dir * mag).coerceIn(screenH * 0.12f, screenH * 0.88f)
+                                val sx = x.coerceIn(screenW * 0.15f, screenW * 0.85f)
+                                dispatchSwipe(sx, startY, sx, endY, 220L)
+                            } else {
+                                val dir = if (dx >= 0f) 1f else -1f
+                                val mag = (kotlin.math.abs(dx) * 8f).coerceIn(screenW * 0.28f, screenW * 0.65f)
+                                val startX = if (dir > 0f) (screenW * 0.25f) else (screenW * 0.75f)
+                                val endX = (startX + dir * mag).coerceIn(screenW * 0.10f, screenW * 0.90f)
+                                val sy = y.coerceIn(screenH * 0.20f, screenH * 0.80f)
+                                dispatchSwipe(startX, sy, endX, sy, 220L)
+                            }
                         }
                     }
                 }
@@ -101,6 +118,10 @@ class LanHubAccessibilityService : AccessibilityService() {
                         "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
                         "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
                         "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+                        "swipe_up" -> dispatchSwipe(screenW * 0.5f, screenH * 0.72f, screenW * 0.5f, screenH * 0.26f, 240L)
+                        "swipe_down" -> dispatchSwipe(screenW * 0.5f, screenH * 0.28f, screenW * 0.5f, screenH * 0.74f, 240L)
+                        "swipe_left" -> dispatchSwipe(screenW * 0.80f, screenH * 0.5f, screenW * 0.20f, screenH * 0.5f, 220L)
+                        "swipe_right" -> dispatchSwipe(screenW * 0.20f, screenH * 0.5f, screenW * 0.80f, screenH * 0.5f, 220L)
                     }
                 }
                 "key" -> {

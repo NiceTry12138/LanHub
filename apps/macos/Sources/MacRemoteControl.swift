@@ -86,11 +86,20 @@ final class MacRemoteToastWindow {
 
 final class MacInputInjector {
     private var isMouseDown = false
+    private var downPoint: CGPoint = .zero
+    private var didStartDrag = false
+    private var lastClickTime: TimeInterval = 0
+    private var lastClickPoint: CGPoint = .zero
+    private var currentClickState: Int64 = 1
 
-    func handleInputJson(_ json: String) {
+    @discardableResult
+    func handleInputJson(_ json: String) -> Bool {
+        guard MacRemotePermissions.hasAccessibilityPermission() else {
+            return false
+        }
         guard let data = json.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let kind = dict["kind"] as? String else { return }
+              let kind = dict["kind"] as? String else { return true }
 
         let bounds = CGDisplayBounds(CGMainDisplayID())
 
@@ -105,23 +114,58 @@ final class MacInputInjector {
 
             switch action {
             case "down":
+                let now = ProcessInfo.processInfo.systemUptime
+                let dist = hypot(pt.x - lastClickPoint.x, pt.y - lastClickPoint.y)
+                if now - lastClickTime < 0.42 && dist < 28 {
+                    currentClickState = min(3, currentClickState + 1)
+                } else {
+                    currentClickState = 1
+                }
+                lastClickTime = now
+                lastClickPoint = pt
                 isMouseDown = true
-                postMouse(.leftMouseDown, at: pt, button: .left)
+                didStartDrag = false
+                downPoint = pt
+                moveCursor(to: pt)
+                postMouse(.leftMouseDown, at: pt, button: .left, clickState: currentClickState)
             case "move":
-                postMouse(isMouseDown ? .leftMouseDragged : .mouseMoved, at: pt, button: .left)
+                if isMouseDown {
+                    let dist = hypot(pt.x - downPoint.x, pt.y - downPoint.y)
+                    if didStartDrag || dist >= 6.0 {
+                        didStartDrag = true
+                        postMouse(.leftMouseDragged, at: pt, button: .left, clickState: currentClickState)
+                    }
+                } else {
+                    moveCursor(to: pt)
+                }
             case "up":
+                let releasePt = didStartDrag ? pt : downPoint
                 isMouseDown = false
-                postMouse(.leftMouseUp, at: pt, button: .left)
+                didStartDrag = false
+                postMouse(.leftMouseUp, at: releasePt, button: .left, clickState: currentClickState)
             case "click":
-                postMouse(.leftMouseDown, at: pt, button: .left)
-                postMouse(.leftMouseUp, at: pt, button: .left)
+                moveCursor(to: pt)
+                postMouse(.leftMouseDown, at: pt, button: .left, clickState: 1)
+                usleep(12_000)
+                postMouse(.leftMouseUp, at: pt, button: .left, clickState: 1)
+            case "double_click":
+                moveCursor(to: pt)
+                postMouse(.leftMouseDown, at: pt, button: .left, clickState: 1)
+                postMouse(.leftMouseUp, at: pt, button: .left, clickState: 1)
+                usleep(20_000)
+                postMouse(.leftMouseDown, at: pt, button: .left, clickState: 2)
+                postMouse(.leftMouseUp, at: pt, button: .left, clickState: 2)
             case "right_click":
-                postMouse(.rightMouseDown, at: pt, button: .right)
-                postMouse(.rightMouseUp, at: pt, button: .right)
+                moveCursor(to: pt)
+                postMouse(.rightMouseDown, at: pt, button: .right, clickState: 1)
+                usleep(12_000)
+                postMouse(.rightMouseUp, at: pt, button: .right, clickState: 1)
             case "scroll":
+                moveCursor(to: pt)
                 let dx = Int32((dict["dx"] as? Double) ?? 0)
                 let dy = Int32((dict["dy"] as? Double) ?? 0)
-                if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+                let src = CGEventSource(stateID: .hidSystemState)
+                if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
                     ev.post(tap: .cghidEventTap)
                 }
             default:
@@ -135,10 +179,21 @@ final class MacInputInjector {
                 injectNamedKey(keyName)
             }
         }
+        return true
     }
 
-    private func postMouse(_ type: CGEventType, at pt: CGPoint, button: CGMouseButton) {
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: button) {
+    private func moveCursor(to pt: CGPoint) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postMouse(_ type: CGEventType, at pt: CGPoint, button: CGMouseButton, clickState: Int64) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: pt, mouseButton: button) {
+            ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+            ev.setIntegerValueField(.mouseEventButtonNumber, value: button == .right ? 1 : 0)
             ev.post(tap: .cghidEventTap)
         }
     }
@@ -210,7 +265,8 @@ final class MacScreenHost: NSObject, SCStreamOutput, SCStreamDelegate {
         Task {
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                guard let display = content.displays.first else {
+                let mainId = CGMainDisplayID()
+                guard let display = content.displays.first(where: { $0.displayID == mainId }) ?? content.displays.first else {
                     onError("未找到可采集的显示器")
                     return
                 }

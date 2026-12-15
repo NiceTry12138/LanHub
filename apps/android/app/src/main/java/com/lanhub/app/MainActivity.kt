@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.projection.MediaProjectionManager
@@ -20,6 +21,9 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -123,6 +127,7 @@ class MainActivity : ComponentActivity() {
     private var remoteViewingPeer by mutableStateOf<PeerDevice?>(null)
     private var remoteVideoWidth by mutableIntStateOf(0)
     private var remoteVideoHeight by mutableIntStateOf(0)
+    private var remoteLandscape by mutableStateOf(false)
 
     // Pairing dialogs
     private var pinDisplayEvent by mutableStateOf<PairPinDisplayEvent?>(null)
@@ -293,7 +298,9 @@ class MainActivity : ComponentActivity() {
                             peer = viewing,
                             videoWidth = remoteVideoWidth,
                             videoHeight = remoteVideoHeight,
+                            isLandscape = remoteLandscape,
                             decoder = videoDecoder,
+                            onToggleLandscape = { setRemoteLandscapeMode(!remoteLandscape) },
                             onRequestKeyframe = { bridge.remoteRequestKeyframe(viewing.deviceId) },
                             onPointer = { action, nx, ny, dx, dy ->
                                 sendRemotePointer(viewing.deviceId, action, nx, ny, dx, dy)
@@ -473,6 +480,10 @@ class MainActivity : ComponentActivity() {
         remoteVideoWidth = 0
         remoteVideoHeight = 0
         remoteViewingPeer = peer
+        val preferLandscape = peer.os.equals("macos", ignoreCase = true) ||
+            peer.os.equals("windows", ignoreCase = true) ||
+            peer.os.equals("linux", ignoreCase = true)
+        setRemoteLandscapeMode(preferLandscape)
         bridge.remoteRequestStart(peer.deviceId, maxFps = 25, maxWidth = 1280, bitrateKbps = 3000)
     }
 
@@ -483,6 +494,30 @@ class MainActivity : ComponentActivity() {
         remoteViewingPeer = null
         remoteVideoWidth = 0
         remoteVideoHeight = 0
+        restoreDefaultOrientation()
+    }
+
+    private fun setRemoteLandscapeMode(landscape: Boolean) {
+        remoteLandscape = landscape
+        requestedOrientation = if (landscape) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (landscape) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private fun restoreDefaultOrientation() {
+        remoteLandscape = false
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.show(WindowInsetsCompat.Type.systemBars())
     }
 
     private fun sendRemotePointer(peerId: String, action: String, nx: Double, ny: Double, dx: Double, dy: Double) {
