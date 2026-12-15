@@ -14,3 +14,5 @@ export const setVideoCallback: (cb: (peerId: string, width: number, height: numb
 export const remoteStart: (peerId: string, maxFps: number, maxWidth: number, preferCodec: number) => boolean;
 export const remoteStop: (peerId: string) => void;
 export const remoteSendInput: (peerId: string, inputJson: string) => boolean;
+export const setRelayConfig: (host: string, port: number, token: string) => boolean;
+export const getRelayConfigJson: () => string;

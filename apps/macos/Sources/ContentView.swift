@@ -25,6 +25,10 @@ struct ContentView: View {
     @ObservedObject var vm: LanHubViewModel
     @State private var selectedTab: SidebarTab = .devices
     @State private var pinInputText: String = ""
+    @State private var showRelaySheet: Bool = false
+    @State private var relayHostDraft: String = ""
+    @State private var relayPortDraft: String = "53320"
+    @State private var relayTokenDraft: String = ""
 
     var body: some View {
         NavigationSplitView {
@@ -119,6 +123,60 @@ struct ContentView: View {
                     vm.stopControlling()
                 }
         }
+        .sheet(isPresented: $showRelaySheet) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("远程中继服务器设置")
+                    .font(.title3.bold())
+                Text("默认仅使用局域网直连。配置公网中继服务器 IP 与端口后，将额外并行接入不同局域网的设备（同局域网依然优先直连，所有数据均端到端加密）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Text("当前状态：\(vm.relayStatus)")
+                    .font(.caption.bold())
+                    .foregroundStyle(vm.relayConnected ? .green : (vm.relayEnabled ? .orange : .secondary))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("服务器 IP 或域名").font(.caption)
+                    TextField("例如：1.2.3.4", text: $relayHostDraft)
+                        .textFieldStyle(.roundedBorder)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("端口").font(.caption)
+                    TextField("默认 53320", text: $relayPortDraft)
+                        .textFieldStyle(.roundedBorder)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("接入密钥 / Token（可选，与服务端 --token 一致）").font(.caption)
+                    TextField("留空则使用默认房间", text: $relayTokenDraft)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                HStack {
+                    if vm.relayEnabled {
+                        Button("清除（仅局域网）", role: .destructive) {
+                            vm.clearRelayConfig()
+                            showRelaySheet = false
+                        }
+                    }
+                    Spacer()
+                    Button("取消") { showRelaySheet = false }
+                    Button("保存并连接") {
+                        let port = UInt16(relayPortDraft.trimmingCharacters(in: .whitespaces)) ?? 53320
+                        vm.saveRelayConfig(host: relayHostDraft, port: port, token: relayTokenDraft)
+                        showRelaySheet = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(relayHostDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(22)
+            .frame(width: 430)
+            .onAppear {
+                relayHostDraft = vm.relayHost
+                relayPortDraft = vm.relayPort > 0 ? String(vm.relayPort) : "53320"
+                relayTokenDraft = vm.relayToken
+            }
+        }
     }
 
     private func submitCurrentPin(sessionId: String) {
@@ -162,6 +220,17 @@ struct ContentView: View {
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
+            }
+
+            Button {
+                showRelaySheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(vm.relayConnected ? Color.green : (vm.relayEnabled ? Color.orange : Color.secondary.opacity(0.5)))
+                        .frame(width: 7, height: 7)
+                    Text(vm.relayConnected ? "中继已连" : (vm.relayEnabled ? "中继中..." : "中继服务器"))
+                }
             }
 
             Button {
@@ -557,7 +626,8 @@ private struct PeerCardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(peer.device_name)
                         .font(.headline)
-                    Text("\(peer.os.uppercased()) · \(peer.ip):\(peer.port)")
+                    let endpointStr = (peer.via_relay ?? false) ? "服务器中继" : "\(peer.ip):\(peer.port)"
+                    Text("\(peer.os.uppercased()) · \(endpointStr)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospaced()

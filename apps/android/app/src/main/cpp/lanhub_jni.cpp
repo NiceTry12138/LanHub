@@ -361,6 +361,23 @@ Java_com_lanhub_app_LanHubBridge_nativeRemoteSendInput(JNIEnv* env, jobject, jlo
     return lanhub_remote_send_input(ctx->handle, pid.c_str(), json.c_str()) == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_lanhub_app_LanHubBridge_nativeSetRelayConfig(JNIEnv* env, jobject, jlong ptr, jstring host, jint port, jstring token) {
+    auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
+    if (ctx == nullptr || ctx->handle == nullptr) return JNI_FALSE;
+    std::string h = jstring_to_std(env, host);
+    std::string t = jstring_to_std(env, token);
+    uint16_t p = (port > 0 && port <= 65535) ? static_cast<uint16_t>(port) : 0;
+    return lanhub_set_relay_config(ctx->handle, h.c_str(), p, t.c_str()) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lanhub_app_LanHubBridge_nativeGetRelayConfigJson(JNIEnv* env, jobject, jlong ptr) {
+    auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);
+    if (ctx == nullptr || ctx->handle == nullptr) return env->NewStringUTF("{}");
+    return env->NewStringUTF(lanhub_get_relay_config_json(ctx->handle));
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_lanhub_app_LanHubBridge_nativeGetDeviceId(JNIEnv* env, jobject, jlong ptr) {
     auto* ctx = reinterpret_cast<JniBridgeContext*>(ptr);

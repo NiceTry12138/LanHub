@@ -11,6 +11,7 @@ data class PeerDevice(
     val fpShort: String,
     val paired: Boolean,
     val connected: Boolean,
+    val viaRelay: Boolean = false,
     val batteryPct: Int,
     val isCharging: Boolean,
     val netRxBps: Long,
@@ -75,6 +76,15 @@ data class RemoteSessionEvent(
     val preferCodec: Int = 1
 )
 
+data class RelayStatusState(
+    val enabled: Boolean = false,
+    val connected: Boolean = false,
+    val host: String = "",
+    val port: Int = 53320,
+    val token: String = "",
+    val status: String = "未配置（仅局域网）"
+)
+
 class LanHubBridge(
     private val onPeersChanged: (List<PeerDevice>) -> Unit,
     private val onLog: (level: String, message: String) -> Unit,
@@ -85,7 +95,8 @@ class LanHubBridge(
     private val onTransferProgress: (TransferItem) -> Unit,
     private val onRemoteSession: (RemoteSessionEvent) -> Unit,
     private val onRemoteInput: (String) -> Unit,
-    private val onVideoFrame: (peerId: String, width: Int, height: Int, codec: Int, isKeyframe: Boolean, data: ByteArray) -> Unit
+    private val onVideoFrame: (peerId: String, width: Int, height: Int, codec: Int, isKeyframe: Boolean, data: ByteArray) -> Unit,
+    private val onRelayStatus: (RelayStatusState) -> Unit = {}
 ) {
     private var nativePtr: Long = 0L
 
@@ -99,6 +110,7 @@ class LanHubBridge(
         private const val EVENT_PAIR_INPUT_REQUIRED = 7
         private const val EVENT_REMOTE_SESSION = 9
         private const val EVENT_REMOTE_INPUT = 10
+        private const val EVENT_RELAY_STATUS = 11
 
         const val CODEC_H264_ANNEXB = 1
         const val CODEC_JPEG = 2
@@ -184,6 +196,31 @@ class LanHubBridge(
 
     fun remoteSendInput(peerId: String, inputJson: String): Boolean =
         nativePtr != 0L && nativeRemoteSendInput(nativePtr, peerId, inputJson)
+
+    fun setRelayConfig(host: String, port: Int, token: String): Boolean =
+        nativePtr != 0L && nativeSetRelayConfig(nativePtr, host, port, token)
+
+    fun getRelayConfig(): RelayStatusState {
+        if (nativePtr == 0L) return RelayStatusState()
+        return parseRelayStatus(nativeGetRelayConfigJson(nativePtr))
+    }
+
+    private fun parseRelayStatus(json: String): RelayStatusState {
+        return try {
+            val obj = JSONObject(json)
+            val p = obj.optInt("port", 53320)
+            RelayStatusState(
+                enabled = obj.optBoolean("enabled", false),
+                connected = obj.optBoolean("connected", false),
+                host = obj.optString("host", ""),
+                port = if (p > 0) p else 53320,
+                token = obj.optString("token", ""),
+                status = obj.optString("status", "未配置（仅局域网）")
+            )
+        } catch (_: Exception) {
+            RelayStatusState()
+        }
+    }
 
     fun getDeviceId(): String = if (nativePtr != 0L) nativeGetDeviceId(nativePtr) else ""
 
@@ -285,6 +322,7 @@ class LanHubBridge(
                     )
                 }
                 EVENT_REMOTE_INPUT -> onRemoteInput(jsonPayload)
+                EVENT_RELAY_STATUS -> onRelayStatus(parseRelayStatus(jsonPayload))
             }
         } catch (e: Exception) {
             onLog("error", "Event $eventType parse error: ${e.message}")
@@ -307,6 +345,7 @@ class LanHubBridge(
                     fpShort = p.optString("fp_short", ""),
                     paired = p.optBoolean("paired", false),
                     connected = p.optBoolean("connected", false),
+                    viaRelay = p.optBoolean("via_relay", false),
                     batteryPct = p.optInt("battery_pct", -1),
                     isCharging = p.optBoolean("is_charging", false),
                     netRxBps = p.optLong("net_rx_bps", 0L),
@@ -337,6 +376,8 @@ class LanHubBridge(
     private external fun nativeRemoteRequestKeyframe(ptr: Long, peerId: String)
     private external fun nativeRemoteSendVideoFrame(ptr: Long, peerId: String, width: Int, height: Int, codec: Int, isKeyframe: Boolean, data: ByteArray): Boolean
     private external fun nativeRemoteSendInput(ptr: Long, peerId: String, inputJson: String): Boolean
+    private external fun nativeSetRelayConfig(ptr: Long, host: String, port: Int, token: String): Boolean
+    private external fun nativeGetRelayConfigJson(ptr: Long): String
     private external fun nativeGetDeviceId(ptr: Long): String
     private external fun nativeGetFingerprintShort(ptr: Long): String
 }

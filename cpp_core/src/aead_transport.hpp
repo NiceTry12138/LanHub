@@ -132,6 +132,10 @@ int tcp_listen_ipv4(uint16_t preferred_port, uint16_t& out_bound_port);
 /* Returns: >= 0 client fd, -2 timeout, -1 fatal error */
 int tcp_accept_timeout(int listen_fd, int timeout_ms, std::string& out_peer_ip);
 int tcp_connect_ipv4(const std::string& ip, uint16_t port, int timeout_ms = 3000);
+int tcp_connect_host(const std::string& host, uint16_t port, int timeout_ms = 3000);
+bool tcp_send_line(int fd, std::string_view line);
+/* Returns: 1 = line read, 0 = timeout, -1 = EOF/error */
+int tcp_recv_line_timeout(int fd, std::string& out_line, int timeout_ms, size_t max_len = 65536);
 void tcp_close_fd(int fd);
 
 } // namespace lanhub

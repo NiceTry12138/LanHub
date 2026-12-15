@@ -14,6 +14,7 @@ interface PeerItem {
   fp_short: string;
   paired: boolean;
   connected: boolean;
+  via_relay?: boolean;
   battery_pct: number;
   is_charging: boolean;
   net_rx_bps: number;
@@ -111,6 +112,15 @@ interface SystemInputMsg {
   action: string;
 }
 
+interface RelayConfigPayload {
+  enabled?: boolean;
+  connected?: boolean;
+  host?: string;
+  port?: number;
+  token?: string;
+  status?: string;
+}
+
 @Entry
 @Component
 struct Index {
@@ -139,6 +149,14 @@ struct Index {
   @State remoteShowKb: boolean = false;
   @State remoteTextInput: string = '';
 
+  @State showRelayPanel: boolean = false;
+  @State relayEnabled: boolean = false;
+  @State relayConnected: boolean = false;
+  @State relayHost: string = '';
+  @State relayPortStr: string = '53320';
+  @State relayToken: string = '';
+  @State relayStatus: string = '未配置（仅局域网）';
+
   private canvasW: number = 1;
   private canvasH: number = 1;
   private frameW: number = 0;
@@ -158,6 +176,7 @@ struct Index {
       this.handleVideoFrame(peerId, width, height, codec, data);
     });
     this.fpShort = lanhub.getFingerprintShort();
+    this.applyRelayConfigJson(lanhub.getRelayConfigJson());
     lanhub.start();
     this.refreshMetrics();
     this.timerId = setInterval(() => {
@@ -255,9 +274,26 @@ struct Index {
         if (rs.action === 'stop' && rs.peer_id === this.remotePeerId) {
           this.stopRemoteControl();
         }
+      } else if (eventType === 11) {
+        this.applyRelayConfigJson(json);
       }
     } catch {
       // ignore malformed JSON
+    }
+  }
+
+  private applyRelayConfigJson(json: string): void {
+    try {
+      const cfg = JSON.parse(json) as RelayConfigPayload;
+      this.relayEnabled = cfg.enabled === true;
+      this.relayConnected = cfg.connected === true;
+      this.relayHost = cfg.host ?? '';
+      const p: number = cfg.port ?? 53320;
+      this.relayPortStr = p > 0 ? String(p) : '53320';
+      this.relayToken = cfg.token ?? '';
+      this.relayStatus = cfg.status ?? '未配置（仅局域网）';
+    } catch {
+      // ignore
     }
   }
 
@@ -514,10 +550,49 @@ struct Index {
             .fontSize(12).fontColor('#666666')
         }.alignItems(HorizontalAlign.Start)
         Blank()
+        Button(this.relayConnected ? '中继已连' : (this.relayEnabled ? '中继中' : '中继服务器'))
+          .height(32)
+          .margin({ right: 6 })
+          .onClick(() => {
+            this.showRelayPanel = !this.showRelayPanel;
+          })
         Button('扫描').height(32).onClick(() => {
           lanhub.triggerScan();
         })
       }.width('100%').padding(12)
+
+      if (this.showRelayPanel) {
+        Column({ space: 8 }) {
+          Text('远程中继服务器（额外接入，局域网仍优先直连）').fontSize(13).fontWeight(FontWeight.Medium)
+          Text(`状态：${this.relayStatus}`).fontSize(12).fontColor(this.relayConnected ? '#16A34A' : '#EA580C')
+          TextInput({ placeholder: '服务器 IP 或域名（如 1.2.3.4）', text: this.relayHost })
+            .onChange((v: string) => { this.relayHost = v; })
+          TextInput({ placeholder: '端口（默认 53320）', text: this.relayPortStr })
+            .type(InputType.Number)
+            .onChange((v: string) => { this.relayPortStr = v; })
+          TextInput({ placeholder: '接入密钥 Token（可选）', text: this.relayToken })
+            .onChange((v: string) => { this.relayToken = v; })
+          Row({ space: 8 }) {
+            Button('保存并连接').height(32).onClick(() => {
+              const parsed: number = Number.parseInt(this.relayPortStr, 10);
+              const port: number = (!Number.isNaN(parsed) && parsed > 0 && parsed <= 65535) ? parsed : 53320;
+              lanhub.setRelayConfig(this.relayHost.trim(), port, this.relayToken.trim());
+              this.applyRelayConfigJson(lanhub.getRelayConfigJson());
+              this.showRelayPanel = false;
+            })
+            if (this.relayEnabled) {
+              Button('仅局域网').height(32).backgroundColor('#DC2626').onClick(() => {
+                lanhub.setRelayConfig('', 0, '');
+                this.applyRelayConfigJson(lanhub.getRelayConfigJson());
+                this.showRelayPanel = false;
+              })
+            }
+            Button('收起').height(32).onClick(() => {
+              this.showRelayPanel = false;
+            })
+          }
+        }.width('92%').padding(12).backgroundColor('#EFF6FF').borderRadius(12).margin({ bottom: 8 })
+      }
 
       if (this.pinDisplaySid.length > 0) {
         Column({ space: 8 }) {
@@ -566,7 +641,7 @@ struct Index {
                     Text(p.paired && p.connected ? '已加密连接' : (p.paired ? '重连中' : '未配对'))
                       .fontSize(12).fontColor(p.paired && p.connected ? '#16A34A' : '#EA580C')
                   }.width('100%')
-                  Text(`${p.os.toUpperCase()} · ${p.ip}:${p.port} · FP ${p.fp_short}`).fontSize(12).fontColor('#666666')
+                  Text(`${p.os.toUpperCase()} · ${p.via_relay === true ? '服务器中继' : `${p.ip}:${p.port}`} · FP ${p.fp_short}`).fontSize(12).fontColor('#666666')
                   Text(`电量: ${p.battery_pct >= 0 ? p.battery_pct + '%' : '--'} | 消息: ${p.unread_notifications >= 0 ? p.unread_notifications : '--'}`).fontSize(12)
                   Row({ space: 8 }) {
                     Blank()

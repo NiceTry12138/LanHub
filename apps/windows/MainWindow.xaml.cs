@@ -135,6 +135,7 @@ public partial class MainWindow : Window
         _videoCallbackPin = OnCoreVideo;
         LanHubNative.lanhub_set_event_callback(_handle, _callbackPin, IntPtr.Zero);
         LanHubNative.lanhub_set_video_callback(_handle, _videoCallbackPin, IntPtr.Zero);
+        RefreshRelayButtonFromCore();
         LanHubNative.lanhub_start(_handle);
 
         _metricsTimer.Interval = TimeSpan.FromSeconds(2);
@@ -291,6 +292,9 @@ public partial class MainWindow : Window
                         _inputInjector.HandleInputJson(json);
                     }
                     break;
+                case LanHubNative.EVENT_RELAY_STATUS:
+                    UpdateRelayButtonFromJson(json);
+                    break;
             }
         }
         catch (Exception ex)
@@ -307,6 +311,7 @@ public partial class MainWindow : Window
         {
             bool paired = p.GetProperty("paired").GetBoolean();
             bool connected = p.TryGetProperty("connected", out var c) && c.GetBoolean();
+            bool viaRelay = p.TryGetProperty("via_relay", out var vr) && vr.GetBoolean();
             int bat = p.GetProperty("battery_pct").GetInt32();
             bool chg = p.GetProperty("is_charging").GetBoolean();
             ulong rx = p.GetProperty("net_rx_bps").GetUInt64();
@@ -315,6 +320,7 @@ public partial class MainWindow : Window
 
             string batStr = bat >= 0 ? $"{bat}%{(chg ? " ⚡" : "")}" : "--";
             string notifStr = notif >= 0 ? $"{notif} 条" : "--";
+            string endpoint = viaRelay ? "服务器中继" : $"{p.GetProperty("ip").GetString()}:{p.GetProperty("port").GetInt32()}";
 
             _peers.Add(new PeerRow
             {
@@ -324,7 +330,7 @@ public partial class MainWindow : Window
                 Paired = paired,
                 Connected = connected,
                 StatusBadge = paired && connected ? "已加密连接" : (paired ? "已配对 · 重连中" : "未配对"),
-                EndpointLine = $"{p.GetProperty("os").GetString()?.ToUpperInvariant()} · {p.GetProperty("ip").GetString()}:{p.GetProperty("port").GetInt32()} · FP {p.GetProperty("fp_short").GetString()}",
+                EndpointLine = $"{p.GetProperty("os").GetString()?.ToUpperInvariant()} · {endpoint} · FP {p.GetProperty("fp_short").GetString()}",
                 MetricsLine = $"电量: {batStr}  |  ↓{WindowsMetricsCollector.FormatBps(rx)} ↑{WindowsMetricsCollector.FormatBps(tx)}  |  消息: {notifStr}"
             });
         }
@@ -542,6 +548,114 @@ public partial class MainWindow : Window
     private void OnScanClick(object sender, RoutedEventArgs e)
     {
         if (_handle != IntPtr.Zero) LanHubNative.lanhub_trigger_scan(_handle);
+    }
+
+    private void RefreshRelayButtonFromCore()
+    {
+        if (_handle == IntPtr.Zero) return;
+        string json = Marshal.PtrToStringUTF8(LanHubNative.lanhub_get_relay_config_json(_handle)) ?? "{}";
+        UpdateRelayButtonFromJson(json);
+    }
+
+    private void UpdateRelayButtonFromJson(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            bool enabled = root.TryGetProperty("enabled", out var en) && en.GetBoolean();
+            bool connected = root.TryGetProperty("connected", out var cn) && cn.GetBoolean();
+            RelayConfigBtn.Content = connected ? "中继:已连" : (enabled ? "中继:连接中" : "中继服务器");
+        }
+        catch { }
+    }
+
+    private void OnRelayConfigClick(object sender, RoutedEventArgs e)
+    {
+        if (_handle == IntPtr.Zero) return;
+        string curHost = "", curToken = "", curStatus = "未配置（仅局域网）";
+        ushort curPort = 53320;
+        bool curEnabled = false;
+        try
+        {
+            string json = Marshal.PtrToStringUTF8(LanHubNative.lanhub_get_relay_config_json(_handle)) ?? "{}";
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            curEnabled = root.TryGetProperty("enabled", out var en) && en.GetBoolean();
+            curHost = root.TryGetProperty("host", out var h) ? h.GetString() ?? "" : "";
+            int p = root.TryGetProperty("port", out var pt) ? pt.GetInt32() : 53320;
+            curPort = (p > 0 && p <= 65535) ? (ushort)p : (ushort)53320;
+            curToken = root.TryGetProperty("token", out var tk) ? tk.GetString() ?? "" : "";
+            curStatus = root.TryGetProperty("status", out var st) ? st.GetString() ?? curStatus : curStatus;
+        }
+        catch { }
+
+        var panel = new StackPanel { Margin = new Thickness(18) };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "默认仅使用局域网直连。配置中继服务器 IP 与端口后将额外接入跨网设备（同局域网仍优先直连）。",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 0, 8)
+        });
+        panel.Children.Add(new TextBlock { Text = $"当前状态：{curStatus}", FontSize = 12, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 10) });
+
+        panel.Children.Add(new TextBlock { Text = "服务器 IP 或域名：", FontSize = 12 });
+        var hostBox = new System.Windows.Controls.TextBox { Text = curHost, Margin = new Thickness(0, 4, 0, 8), Padding = new Thickness(6, 4, 6, 4) };
+        panel.Children.Add(hostBox);
+
+        panel.Children.Add(new TextBlock { Text = "端口（默认 53320）：", FontSize = 12 });
+        var portBox = new System.Windows.Controls.TextBox { Text = curPort.ToString(), Margin = new Thickness(0, 4, 0, 8), Padding = new Thickness(6, 4, 6, 4) };
+        panel.Children.Add(portBox);
+
+        panel.Children.Add(new TextBlock { Text = "接入密钥 Token（可选，与服务端 --token 一致）：", FontSize = 12 });
+        var tokenBox = new System.Windows.Controls.TextBox { Text = curToken, Margin = new Thickness(0, 4, 0, 14), Padding = new Thickness(6, 4, 6, 4) };
+        panel.Children.Add(tokenBox);
+
+        var btnRow = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+        var dlg = new Window
+        {
+            Title = "远程中继服务器设置",
+            Content = panel,
+            Width = 430,
+            Height = 350,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+            ResizeMode = ResizeMode.NoResize
+        };
+
+        void Apply(string h, ushort port, string t)
+        {
+            IntPtr hPtr = Marshal.StringToCoTaskMemUTF8(h);
+            IntPtr tPtr = Marshal.StringToCoTaskMemUTF8(t);
+            try { LanHubNative.lanhub_set_relay_config(_handle, hPtr, port, tPtr); }
+            finally { Marshal.FreeCoTaskMem(hPtr); Marshal.FreeCoTaskMem(tPtr); }
+            RefreshRelayButtonFromCore();
+            ShowBanner(string.IsNullOrWhiteSpace(h) ? "已清除中继（恢复仅局域网）" : $"已保存中继 {h}:{port}（局域网保持启用）");
+            dlg.Close();
+        }
+
+        if (curEnabled)
+        {
+            var clearBtn = new System.Windows.Controls.Button { Content = "清除（仅局域网）", Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 8, 0) };
+            clearBtn.Click += (_, _) => Apply("", 0, "");
+            btnRow.Children.Add(clearBtn);
+        }
+        var cancelBtn = new System.Windows.Controls.Button { Content = "取消", Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(0, 0, 8, 0) };
+        cancelBtn.Click += (_, _) => dlg.Close();
+        var okBtn = new System.Windows.Controls.Button { Content = "保存并连接", Padding = new Thickness(12, 5, 12, 5), IsDefault = true };
+        okBtn.Click += (_, _) =>
+        {
+            string h = hostBox.Text.Trim();
+            if (string.IsNullOrEmpty(h)) return;
+            ushort p = ushort.TryParse(portBox.Text.Trim(), out ushort parsed) && parsed > 0 ? parsed : (ushort)53320;
+            Apply(h, p, tokenBox.Text.Trim());
+        };
+        btnRow.Children.Add(cancelBtn);
+        btnRow.Children.Add(okBtn);
+        panel.Children.Add(btnRow);
+
+        dlg.ShowDialog();
     }
 
     private void OnPairPeerClick(object sender, RoutedEventArgs e)

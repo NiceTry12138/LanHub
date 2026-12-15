@@ -40,7 +40,8 @@ typedef enum LanhubEventType {
     LANHUB_EVENT_PAIR_INPUT_REQUIRED = 7,
     LANHUB_EVENT_NOTIFICATIONS_RECEIVED = 8,
     LANHUB_EVENT_REMOTE_SESSION = 9,
-    LANHUB_EVENT_REMOTE_INPUT = 10
+    LANHUB_EVENT_REMOTE_INPUT = 10,
+    LANHUB_EVENT_RELAY_STATUS = 11
 } LanhubEventType;
 
 typedef enum LanhubVideoCodec {
@@ -161,6 +162,17 @@ LANHUB_API int32_t lanhub_remote_send_input(
     const char* peer_device_id,
     const char* input_json
 );
+
+/* Optional additive relay server (LAN discovery/direct always remains active alongside relay).
+ * Pass empty host or port == 0 to disable relay and use LAN only.
+ */
+LANHUB_API int32_t lanhub_set_relay_config(
+    LanhubHandle* handle,
+    const char* host,
+    uint16_t port,
+    const char* token
+);
+LANHUB_API const char* lanhub_get_relay_config_json(LanhubHandle* handle);
 
 /* Inspection */
 LANHUB_API const char* lanhub_get_device_id(const LanhubHandle* handle);

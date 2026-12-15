@@ -246,13 +246,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install GTK3 & X11 Dev Dependencies
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev pkg-config libx11-dev libxtst-dev
+      - name: Install GTK3, X11 & ARM64 Cross-Compiler Dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev pkg-config libx11-dev libxtst-dev g++-aarch64-linux-gnu
 
-      - name: Build Linux GTK3 App
+      - name: Build Linux GTK3 App & Relay Server (amd64 + arm64)
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           cmake -S apps/linux -B build_linux -DCMAKE_BUILD_TYPE=Release
           cmake --build build_linux --parallel
+          g++ -std=c++20 -O2 -Wall -Wextra -pthread -Icpp_core/src relay_server/main.cpp cpp_core/src/crypto.cpp -o "lanhub-relay-linux-amd64-${RELEASE_TAG}"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -pthread -Icpp_core/src relay_server/main.cpp cpp_core/src/crypto.cpp -o "lanhub-relay-linux-arm64-${RELEASE_TAG}"
 
       - name: Package Tarball and DEB
         env:
@@ -284,7 +288,7 @@ jobs:
           sed -i 's/^          //' "$DEB_ROOT/DEBIAN/control"
           dpkg-deb --build "$DEB_ROOT" "LanHub-Linux-amd64-${RELEASE_TAG}.deb"
 
-      - name: Upload Linux Packages to Release
+      - name: Upload Linux Packages & Relay Binaries to Release
         if: needs.prepare-release.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -293,6 +297,8 @@ jobs:
           gh release upload "$RELEASE_TAG" \
             "LanHub-Linux-x86_64-${RELEASE_TAG}.tar.gz" \
             "LanHub-Linux-amd64-${RELEASE_TAG}.deb" \
+            "lanhub-relay-linux-amd64-${RELEASE_TAG}" \
+            "lanhub-relay-linux-arm64-${RELEASE_TAG}" \
             --clobber
 
   ios-ipa:

@@ -2,6 +2,7 @@
 #include "json_util.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #if defined(_WIN32)
@@ -11,6 +12,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/select.h>
@@ -722,6 +724,136 @@ int tcp_connect_ipv4(const std::string& ip, uint16_t port, int timeout_ms) {
 
     configure_common_tcp_opts(fd);
     return fd;
+}
+
+int tcp_connect_host(const std::string& host, uint16_t port, int timeout_ms) {
+    if (host.empty() || port == 0) return -1;
+#if defined(_WIN32)
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    std::string port_str = std::to_string(port);
+    struct addrinfo* res = nullptr;
+    if (::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) != 0 || res == nullptr) {
+        return -1;
+    }
+
+    int connected_fd = -1;
+    for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+        int fd = static_cast<int>(::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol));
+        if (fd < 0) continue;
+
+#if !defined(_WIN32)
+        int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#else
+        u_long nonblock = 1;
+        ::ioctlsocket(fd, FIONBIO, &nonblock);
+#endif
+
+        int rc = ::connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen));
+        bool ok = (rc == 0);
+        if (!ok) {
+#if defined(_WIN32)
+            bool in_progress = (WSAGetLastError() == WSAEWOULDBLOCK);
+#else
+            bool in_progress = (errno == EINPROGRESS);
+#endif
+            if (in_progress) {
+                fd_set wfds;
+                FD_ZERO(&wfds);
+                FD_SET(fd, &wfds);
+                struct timeval tv{};
+                tv.tv_sec = timeout_ms / 1000;
+                tv.tv_usec = (timeout_ms % 1000) * 1000;
+                if (::select(fd + 1, nullptr, &wfds, nullptr, &tv) > 0) {
+                    int so_err = 0;
+#if defined(_WIN32)
+                    int optlen = sizeof(so_err);
+                    ::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &optlen);
+#else
+                    socklen_t optlen = sizeof(so_err);
+                    ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &optlen);
+#endif
+                    ok = (so_err == 0);
+                }
+            }
+        }
+
+        if (!ok) {
+            tcp_close_fd(fd);
+            continue;
+        }
+
+#if !defined(_WIN32)
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags);
+#else
+        nonblock = 0;
+        ::ioctlsocket(fd, FIONBIO, &nonblock);
+#endif
+        configure_common_tcp_opts(fd);
+        connected_fd = fd;
+        break;
+    }
+
+    ::freeaddrinfo(res);
+    return connected_fd;
+}
+
+bool tcp_send_line(int fd, std::string_view line) {
+    if (fd < 0) return false;
+    std::string framed(line);
+    if (framed.empty() || framed.back() != '\n') framed.push_back('\n');
+    size_t sent = 0;
+    while (sent < framed.size()) {
+#if defined(_WIN32)
+        int n = ::send(fd, framed.data() + sent, static_cast<int>(framed.size() - sent), 0);
+#else
+        ssize_t n = ::send(fd, framed.data() + sent, framed.size() - sent, 0);
+#endif
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+int tcp_recv_line_timeout(int fd, std::string& out_line, int timeout_ms, size_t max_len) {
+    out_line.clear();
+    if (fd < 0) return -1;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (out_line.size() < max_len) {
+        auto now = std::chrono::steady_clock::now();
+        int rem_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        if (rem_ms <= 0) return 0;
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        struct timeval tv{};
+        tv.tv_sec = rem_ms / 1000;
+        tv.tv_usec = (rem_ms % 1000) * 1000;
+        int sel = ::select(fd + 1, &rfds, nullptr, nullptr, &tv);
+        if (sel == 0) return 0;
+        if (sel < 0) return -1;
+
+        char ch = 0;
+#if defined(_WIN32)
+        int n = ::recv(fd, &ch, 1, 0);
+#else
+        ssize_t n = ::recv(fd, &ch, 1, 0);
+#endif
+        if (n <= 0) return -1;
+        if (ch == '\n') {
+            if (!out_line.empty() && out_line.back() == '\r') out_line.pop_back();
+            return 1;
+        }
+        out_line.push_back(ch);
+    }
+    return -1;
 }
 
 EncryptedChannel::EncryptedChannel(int sock_fd) : sock_fd_(sock_fd) {}

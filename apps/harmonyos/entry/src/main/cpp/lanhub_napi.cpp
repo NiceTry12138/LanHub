@@ -363,6 +363,30 @@ napi_value js_remote_send_input(napi_env env, napi_callback_info info) {
     return ret;
 }
 
+napi_value js_set_relay_config(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string host = argc > 0 ? get_string_arg(env, args[0]) : "";
+    int32_t port = 0;
+    if (argc > 1) napi_get_value_int32(env, args[1], &port);
+    std::string token = argc > 2 ? get_string_arg(env, args[2]) : "";
+    uint16_t p = (port > 0 && port <= 65535) ? static_cast<uint16_t>(port) : 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    bool ok = (g_handle != nullptr && lanhub_set_relay_config(g_handle, host.c_str(), p, token.c_str()) == 0);
+    napi_value ret = nullptr;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value js_get_relay_config_json(napi_env env, napi_callback_info) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const char* json = g_handle != nullptr ? lanhub_get_relay_config_json(g_handle) : "{}";
+    napi_value ret = nullptr;
+    napi_create_string_utf8(env, json, NAPI_AUTO_LENGTH, &ret);
+    return ret;
+}
+
 extern "C" {
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
@@ -381,7 +405,9 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"setVideoCallback", nullptr, js_set_video_callback, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"remoteStart", nullptr, js_remote_start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"remoteStop", nullptr, js_remote_stop, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"remoteSendInput", nullptr, js_remote_send_input, nullptr, nullptr, nullptr, napi_default, nullptr}
+        {"remoteSendInput", nullptr, js_remote_send_input, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setRelayConfig", nullptr, js_set_relay_config, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getRelayConfigJson", nullptr, js_get_relay_config_json, nullptr, nullptr, nullptr, napi_default, nullptr}
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

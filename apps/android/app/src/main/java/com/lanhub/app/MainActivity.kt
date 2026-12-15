@@ -129,6 +129,10 @@ class MainActivity : ComponentActivity() {
     private var remoteVideoHeight by mutableIntStateOf(0)
     private var remoteLandscape by mutableStateOf(false)
 
+    // Additive Relay Server State
+    private var relayState by mutableStateOf(RelayStatusState())
+    private var showRelayDialog by mutableStateOf(false)
+
     // Pairing dialogs
     private var pinDisplayEvent by mutableStateOf<PairPinDisplayEvent?>(null)
     private var pinInputEvent by mutableStateOf<PairInputRequiredEvent?>(null)
@@ -278,6 +282,9 @@ class MainActivity : ComponentActivity() {
                     }
                     videoDecoder.feedFrame(width, height, codec, isKeyframe, data)
                 }
+            },
+            onRelayStatus = { st ->
+                runOnUiThread { relayState = st }
             }
         )
 
@@ -286,6 +293,7 @@ class MainActivity : ComponentActivity() {
         if (bridge.init(deviceName, dataDir)) {
             deviceId = bridge.getDeviceId()
             fingerprintShort = bridge.getFingerprintShort()
+            relayState = bridge.getRelayConfig()
             appendLog("info", "JNI core initialized: $deviceName ($fingerprintShort)")
         } else {
             appendLog("error", "Failed to initialize native LanHub core")
@@ -321,6 +329,7 @@ class MainActivity : ComponentActivity() {
                             isStandbyReady = isStandbyReady,
                             isAccessibilityReady = isAccessibilityReady,
                             controlledByPeerName = controlledByPeerName,
+                            relayState = relayState,
                             peers = peers,
                             clipboardHistory = clipboardHistory,
                             autoApplyClipboard = autoApplyClipboard,
@@ -330,6 +339,7 @@ class MainActivity : ComponentActivity() {
                             selectedTab = selectedTab,
                             onSelectTab = { selectedTab = it },
                             onScan = { bridge.triggerScan() },
+                            onOpenRelaySettings = { showRelayDialog = true },
                             onToggleStandby = { toggleRemoteStandby() },
                             onOpenAccessibility = { openAccessibilitySettings() },
                             onPairPeer = { peerId -> bridge.startPair(peerId) },
@@ -367,6 +377,23 @@ class MainActivity : ComponentActivity() {
                                 pinInputEvent = null
                                 pairErrorMsg = ""
                             }
+                        )
+                    }
+
+                    if (showRelayDialog) {
+                        RelaySettingsDialog(
+                            current = relayState,
+                            onSave = { host, port, token ->
+                                bridge.setRelayConfig(host, port, token)
+                                relayState = bridge.getRelayConfig()
+                                showRelayDialog = false
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    if (host.isBlank()) "已清除中继（仅局域网）" else "已保存中继 $host:$port（局域网保持启用）",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            onDismiss = { showRelayDialog = false }
                         )
                     }
                 }
@@ -487,7 +514,11 @@ class MainActivity : ComponentActivity() {
             peer.os.equals("windows", ignoreCase = true) ||
             peer.os.equals("linux", ignoreCase = true)
         setRemoteLandscapeMode(preferLandscape)
-        bridge.remoteRequestStart(peer.deviceId, maxFps = 25, maxWidth = 1280, bitrateKbps = 3000)
+        if (peer.viaRelay) {
+            bridge.remoteRequestStart(peer.deviceId, maxFps = 15, maxWidth = 960, bitrateKbps = 1500)
+        } else {
+            bridge.remoteRequestStart(peer.deviceId, maxFps = 25, maxWidth = 1280, bitrateKbps = 3000)
+        }
     }
 
     private fun stopControllingRemote() {
@@ -809,6 +840,74 @@ private fun PairPinInputDialog(
     )
 }
 
+@Composable
+private fun RelaySettingsDialog(
+    current: RelayStatusState,
+    onSave: (host: String, port: Int, token: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var host by remember(current.host) { mutableStateOf(current.host) }
+    var portStr by remember(current.port) { mutableStateOf(if (current.port > 0) current.port.toString() else "53320") }
+    var token by remember(current.token) { mutableStateOf(current.token) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("远程中继服务器") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "默认使用局域网直连。填写公网中继服务器后将额外接入跨网设备（同局域网仍优先直连）。",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "状态：${current.status}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (current.connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                )
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = { host = it },
+                    singleLine = true,
+                    label = { Text("服务器 IP 或域名") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = portStr,
+                    onValueChange = { s -> portStr = s.filter { it.isDigit() }.take(5) },
+                    singleLine = true,
+                    label = { Text("端口（默认 53320）") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = token,
+                    onValueChange = { token = it },
+                    singleLine = true,
+                    label = { Text("接入密钥 Token（可选）") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val p = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 53320
+                    onSave(host.trim(), p, token.trim())
+                },
+                enabled = host.isNotBlank()
+            ) { Text("保存并连接") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (current.enabled) {
+                    TextButton(onClick = { onSave("", 0, "") }) { Text("仅局域网") }
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        }
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LanHubScreen(
@@ -819,6 +918,7 @@ private fun LanHubScreen(
     isStandbyReady: Boolean,
     isAccessibilityReady: Boolean,
     controlledByPeerName: String?,
+    relayState: RelayStatusState,
     peers: List<PeerDevice>,
     clipboardHistory: List<ClipboardItem>,
     autoApplyClipboard: Boolean,
@@ -828,6 +928,7 @@ private fun LanHubScreen(
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
     onScan: () -> Unit,
+    onOpenRelaySettings: () -> Unit,
     onToggleStandby: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onPairPeer: (String) -> Unit,
@@ -855,6 +956,16 @@ private fun LanHubScreen(
                     }
                 },
                 actions = {
+                    TextButton(onClick = onOpenRelaySettings) {
+                        Text(
+                            text = when {
+                                relayState.connected -> "中继:已连"
+                                relayState.enabled -> "中继:重连中"
+                                else -> "中继服务器"
+                            },
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
                     IconButton(onClick = onScan, enabled = isRunning) {
                         Icon(Icons.Default.Refresh, contentDescription = "扫描")
                     }
@@ -1059,8 +1170,9 @@ private fun DevicesTab(
                                 color = if (peer.paired && peer.connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
                             )
                         }
+                        val endpointStr = if (peer.viaRelay) "服务器中继" else "${peer.ip}:${peer.port}"
                         Text(
-                            text = "${peer.os.uppercase()} · ${peer.ip}:${peer.port} · FP ${peer.fpShort}",
+                            text = "${peer.os.uppercase()} · $endpointStr · FP ${peer.fpShort}",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace
                         )

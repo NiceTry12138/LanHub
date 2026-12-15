@@ -161,6 +161,7 @@ struct AppState {
     LinuxMetricsCollector metrics;
     GtkWidget* window = nullptr;
     GtkWidget* status_label = nullptr;
+    GtkWidget* relay_btn = nullptr;
     GtkWidget* allow_remote_check = nullptr;
     GtkWidget* peers_box = nullptr;
     GtkWidget* notifs_box = nullptr;
@@ -305,6 +306,87 @@ void on_scan_clicked(GtkButton*, gpointer ud) {
     lanhub_trigger_scan(static_cast<AppState*>(ud)->handle);
 }
 
+void update_relay_btn_label(AppState* app, const std::string& json_str) {
+    if (!app || !app->relay_btn) return;
+    auto f = lanhub::json::parse_flat_object(json_str);
+    bool enabled = (f["enabled"] == "true");
+    bool connected = (f["connected"] == "true");
+    const char* txt = connected ? "中继:已连" : (enabled ? "中继:连接中" : "中继服务器");
+    gtk_button_set_label(GTK_BUTTON(app->relay_btn), txt);
+}
+
+void on_relay_config_clicked(GtkButton*, gpointer ud) {
+    auto* app = static_cast<AppState*>(ud);
+    if (!app || !app->handle) return;
+
+    std::string cur_json = lanhub_get_relay_config_json(app->handle);
+    auto f = lanhub::json::parse_flat_object(cur_json);
+    bool cur_enabled = (f["enabled"] == "true");
+    std::string cur_host = f["host"];
+    std::string cur_port = (f["port"].empty() || f["port"] == "0") ? "53320" : f["port"];
+    std::string cur_token = f["token"];
+    std::string cur_status = f["status"].empty() ? "未配置（仅局域网）" : f["status"];
+
+    GtkWidget* dlg = gtk_dialog_new_with_buttons(
+        "远程中继服务器设置",
+        GTK_WINDOW(app->window),
+        GTK_DIALOG_DESTROY_WITH_PARENT,
+        "清除（仅局域网）", GTK_RESPONSE_REJECT,
+        "取消", GTK_RESPONSE_CANCEL,
+        "保存并连接", GTK_RESPONSE_OK,
+        nullptr
+    );
+    if (!cur_enabled) {
+        gtk_dialog_set_response_sensitive(GTK_DIALOG(dlg), GTK_RESPONSE_REJECT, FALSE);
+    }
+
+    GtkWidget* area = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    gtk_container_set_border_width(GTK_CONTAINER(area), 14);
+    gtk_box_set_spacing(GTK_BOX(area), 8);
+
+    GtkWidget* desc = gtk_label_new("默认仅使用局域网直连。配置中继服务器后将额外接入跨网设备（同局域网仍优先直连）。");
+    gtk_label_set_line_wrap(GTK_LABEL(desc), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(desc), 0.0f);
+    gtk_box_pack_start(GTK_BOX(area), desc, FALSE, FALSE, 0);
+
+    std::string st_txt = "当前状态：" + cur_status;
+    GtkWidget* st_lbl = gtk_label_new(st_txt.c_str());
+    gtk_label_set_xalign(GTK_LABEL(st_lbl), 0.0f);
+    gtk_box_pack_start(GTK_BOX(area), st_lbl, FALSE, FALSE, 0);
+
+    GtkWidget* host_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(host_entry), "服务器 IP 或域名（如 1.2.3.4）");
+    gtk_entry_set_text(GTK_ENTRY(host_entry), cur_host.c_str());
+    gtk_box_pack_start(GTK_BOX(area), host_entry, FALSE, FALSE, 0);
+
+    GtkWidget* port_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(port_entry), "端口（默认 53320）");
+    gtk_entry_set_text(GTK_ENTRY(port_entry), cur_port.c_str());
+    gtk_box_pack_start(GTK_BOX(area), port_entry, FALSE, FALSE, 0);
+
+    GtkWidget* token_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(token_entry), "接入密钥 Token（可选）");
+    gtk_entry_set_text(GTK_ENTRY(token_entry), cur_token.c_str());
+    gtk_box_pack_start(GTK_BOX(area), token_entry, FALSE, FALSE, 0);
+
+    gtk_widget_show_all(dlg);
+    gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    if (resp == GTK_RESPONSE_OK) {
+        const char* h = gtk_entry_get_text(GTK_ENTRY(host_entry));
+        const char* ps = gtk_entry_get_text(GTK_ENTRY(port_entry));
+        const char* t = gtk_entry_get_text(GTK_ENTRY(token_entry));
+        int p = 53320;
+        try { p = std::stoi(ps ? ps : "53320"); } catch (...) { p = 53320; }
+        if (p <= 0 || p > 65535) p = 53320;
+        lanhub_set_relay_config(app->handle, h ? h : "", static_cast<uint16_t>(p), t ? t : "");
+        update_relay_btn_label(app, lanhub_get_relay_config_json(app->handle));
+    } else if (resp == GTK_RESPONSE_REJECT) {
+        lanhub_set_relay_config(app->handle, "", 0, "");
+        update_relay_btn_label(app, lanhub_get_relay_config_json(app->handle));
+    }
+    gtk_widget_destroy(dlg);
+}
+
 void on_send_img_all_clicked(GtkButton*, gpointer ud) {
     pick_and_send_images(static_cast<AppState*>(ud), "");
 }
@@ -429,10 +511,12 @@ void rebuild_peers_ui(AppState* app, const std::string& payload) {
         std::string status = (paired && connected) ? "已加密连接" : (paired ? "已配对·重连中" : "未配对");
         std::string bat_str = bat >= 0 ? (std::to_string(bat) + "%" + (chg ? " ⚡" : "")) : "--";
         std::string notif_str = notif >= 0 ? (std::to_string(notif) + " 条") : "--";
+        bool via_relay = (f["via_relay"] == "true");
+        std::string ep = via_relay ? "服务器中继" : (ip + ":" + port);
 
         std::string info_text =
             name + "  [" + status + "]\n" +
-            os + " · " + ip + ":" + port + " · FP " + fp + "\n" +
+            os + " · " + ep + " · FP " + fp + "\n" +
             "电量: " + bat_str + "  |  ↓" + format_bps(rx) + " ↑" + format_bps(tx) + "  |  消息: " + notif_str;
 
         GtkWidget* lbl = gtk_label_new(info_text.c_str());
@@ -607,6 +691,9 @@ gboolean process_ui_event(gpointer raw) {
             }
             break;
         }
+        case LANHUB_EVENT_RELAY_STATUS:
+            update_relay_btn_label(app, ev->payload);
+            break;
         default:
             break;
     }
@@ -713,6 +800,9 @@ int main(int argc, char** argv) {
     gtk_label_set_xalign(GTK_LABEL(app.status_label), 0.0f);
     app.allow_remote_check = gtk_check_button_new_with_label("允许免确认远控");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app.allow_remote_check), TRUE);
+    app.relay_btn = gtk_button_new_with_label("中继服务器");
+    g_signal_connect(app.relay_btn, "clicked", G_CALLBACK(on_relay_config_clicked), &app);
+    update_relay_btn_label(&app, lanhub_get_relay_config_json(app.handle));
     GtkWidget* scan_btn = gtk_button_new_with_label("重新扫描");
     g_signal_connect(scan_btn, "clicked", G_CALLBACK(on_scan_clicked), &app);
     GtkWidget* send_img_btn = gtk_button_new_with_label("发送原图");
@@ -720,6 +810,7 @@ int main(int argc, char** argv) {
     gtk_box_pack_start(GTK_BOX(top), app.status_label, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(top), send_img_btn, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(top), scan_btn, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(top), app.relay_btn, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(top), app.allow_remote_check, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root), top, FALSE, FALSE, 0);
 

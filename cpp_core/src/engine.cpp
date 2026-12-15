@@ -41,6 +41,48 @@ uint64_t parse_u64(const std::unordered_map<std::string, std::string>& m, const 
     }
 }
 
+std::vector<std::string> split_json_objects_array(const std::string& json_str, const std::string& array_key) {
+    std::vector<std::string> out;
+    std::string needle = "\"" + array_key + "\":";
+    size_t pos = json_str.find(needle);
+    if (pos == std::string::npos) return out;
+    size_t lb = json_str.find('[', pos + needle.size());
+    if (lb == std::string::npos) return out;
+    bool in_str = false;
+    bool esc = false;
+    int depth = 0;
+    size_t obj_start = std::string::npos;
+    for (size_t i = lb + 1; i < json_str.size(); ++i) {
+        char c = json_str[i];
+        if (esc) { esc = false; continue; }
+        if (c == '\\' && in_str) { esc = true; continue; }
+        if (c == '\"') { in_str = !in_str; continue; }
+        if (in_str) continue;
+        if (c == ']' && depth == 0) break;
+        if (c == '{') {
+            if (depth == 0) obj_start = i;
+            ++depth;
+        } else if (c == '}') {
+            --depth;
+            if (depth == 0 && obj_start != std::string::npos) {
+                out.push_back(json_str.substr(obj_start, i - obj_start + 1));
+                obj_start = std::string::npos;
+            }
+        }
+    }
+    return out;
+}
+
+std::string relay_room_id(const std::string& token) {
+    if (token.empty()) return "default";
+    return crypto::to_hex(crypto::sha256("lanhub-room:" + token));
+}
+
+std::string relay_auth_mac(const std::string& token, const std::string& nonce, const std::string& subject_id) {
+    if (token.empty()) return "";
+    return crypto::to_hex(crypto::hmac_sha256(token, nonce + "|" + subject_id));
+}
+
 } // namespace
 
 LanhubEngine::LanhubEngine(const LanhubConfig& cfg) {
@@ -61,6 +103,7 @@ LanhubEngine::LanhubEngine(const LanhubConfig& cfg) {
     handshake_id_.os_name = identity_.os_name;
 
     load_trusted_peers();
+    load_relay_config();
 }
 
 LanhubEngine::~LanhubEngine() {
@@ -221,6 +264,8 @@ bool LanhubEngine::start() {
     }
 
     sync_thread_ = std::thread(&LanhubEngine::sync_and_prune_loop, this);
+    relay_thread_ = std::thread(&LanhubEngine::relay_loop, this);
+    emit_relay_status();
     return true;
 }
 
@@ -237,6 +282,15 @@ void LanhubEngine::stop() {
     if (listen_fd_ >= 0) {
         tcp_close_fd(listen_fd_);
         listen_fd_ = -1;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(relay_mutex_);
+        if (relay_ctrl_fd_ >= 0) {
+            tcp_close_fd(relay_ctrl_fd_);
+            relay_ctrl_fd_ = -1;
+        }
+        relay_connected_ = false;
     }
 
     std::vector<std::shared_ptr<PeerSession>> active_sessions;
@@ -262,6 +316,7 @@ void LanhubEngine::stop() {
 
     if (accept_thread_.joinable()) accept_thread_.join();
     if (sync_thread_.joinable()) sync_thread_.join();
+    if (relay_thread_.joinable()) relay_thread_.join();
 
     {
         std::vector<std::thread> to_join;
@@ -437,6 +492,8 @@ void LanhubEngine::update_local_notifications(const std::string& notifications_j
 bool LanhubEngine::start_pair(const std::string& peer_device_id) {
     std::string ip;
     uint16_t port = 0;
+    bool seen_lan = false;
+    bool seen_relay = false;
     std::shared_ptr<PeerSession> existing;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -447,6 +504,8 @@ bool LanhubEngine::start_pair(const std::string& peer_device_id) {
         }
         ip = it->second.ip_address;
         port = it->second.service_port;
+        seen_lan = it->second.seen_on_lan;
+        seen_relay = it->second.seen_on_relay;
         auto sit = sessions_.find(peer_device_id);
         if (sit != sessions_.end() && sit->second && sit->second->active.load()) {
             existing = sit->second;
@@ -470,19 +529,27 @@ bool LanhubEngine::start_pair(const std::string& peer_device_id) {
         return existing->channel->send_json(msg);
     }
 
-    emit_log("info", "Connecting to " + ip + ":" + std::to_string(port) + " for 6-digit PIN pairing");
+    emit_log("info", "Initiating 6-digit PIN pairing with " + peer_device_id.substr(0, 8));
     std::lock_guard<std::mutex> wlock(worker_mutex_);
-    worker_threads_.emplace_back([this, ip, port]() {
-        int fd = tcp_connect_ipv4(ip, port, 3000);
+    worker_threads_.emplace_back([this, peer_device_id, ip, port, seen_lan, seen_relay]() {
+        int fd = -1;
+        bool via_relay = false;
+        if (seen_lan && !ip.empty() && ip != "relay") {
+            fd = tcp_connect_ipv4(ip, port, 2500);
+        }
+        if (fd < 0 && seen_relay) {
+            fd = open_relay_tunnel(peer_device_id);
+            via_relay = (fd >= 0);
+        }
         if (fd < 0) {
-            emit_log("error", "TCP connect failed to " + ip + ":" + std::to_string(port));
+            emit_log("error", "Connect failed for pairing with " + peer_device_id);
             emit_event(
                 LANHUB_EVENT_PAIR_RESULT,
-                "{\"peer_id\":\"\",\"peer_name\":\"\",\"success\":false,\"error\":\"无法连接到设备 TCP 端口\"}"
+                "{\"peer_id\":\"\",\"peer_name\":\"\",\"success\":false,\"error\":\"无法连接到设备（局域网/中继均不可达）\"}"
             );
             return;
         }
-        run_peer_session(fd, false, ip, true);
+        run_peer_session(fd, false, via_relay ? "relay" : ip, true, via_relay);
     });
     return true;
 }
@@ -764,8 +831,13 @@ void LanhubEngine::on_beacon(const DiscoveredBeacon& beacon) {
         if (beacon.type == "bye") {
             auto it = peers_.find(beacon.device_id);
             if (it != peers_.end()) {
-                log_msg = "Peer went offline: " + it->second.device_name + " (" + it->second.ip_address + ")";
-                peers_.erase(it);
+                it->second.seen_on_lan = false;
+                if (!it->second.seen_on_relay && !it->second.connected) {
+                    log_msg = "Peer went offline: " + it->second.device_name + " (" + it->second.ip_address + ")";
+                    peers_.erase(it);
+                } else if (it->second.seen_on_relay) {
+                    it->second.via_relay = true;
+                }
                 changed = true;
             }
         } else {
@@ -782,14 +854,22 @@ void LanhubEngine::on_beacon(const DiscoveredBeacon& beacon) {
                 info.fp_short = beacon.fp_short;
                 info.paired = is_trusted;
                 info.connected = sessions_.count(beacon.device_id) > 0;
+                info.seen_on_lan = true;
+                info.via_relay = false;
                 info.last_seen = now;
-                log_msg = "Discovered peer: " + info.device_name + " [" + info.os_name + "] @ " + info.ip_address;
+                info.last_lan_seen = now;
+                log_msg = "Discovered LAN peer: " + info.device_name + " [" + info.os_name + "] @ " + info.ip_address;
                 peers_.emplace(beacon.device_id, std::move(info));
                 changed = true;
             } else {
                 PeerInfo& info = it->second;
                 info.last_seen = now;
-                if (info.ip_address != beacon.ip_address ||
+                info.last_lan_seen = now;
+                bool was_lan = info.seen_on_lan;
+                info.seen_on_lan = true;
+                if (!info.connected) info.via_relay = false;
+                if (!was_lan ||
+                    info.ip_address != beacon.ip_address ||
                     info.service_port != beacon.service_port ||
                     info.device_name != beacon.device_name ||
                     info.fp_short != beacon.fp_short ||
@@ -818,12 +898,12 @@ void LanhubEngine::accept_loop() {
 
         std::lock_guard<std::mutex> wlock(worker_mutex_);
         worker_threads_.emplace_back([this, client_fd, remote_ip]() {
-            run_peer_session(client_fd, true, remote_ip, false);
+            run_peer_session(client_fd, true, remote_ip, false, false);
         });
     }
 }
 
-void LanhubEngine::run_peer_session(int sock_fd, bool is_server, std::string remote_ip, bool initiate_pair) {
+void LanhubEngine::run_peer_session(int sock_fd, bool is_server, std::string remote_ip, bool initiate_pair, bool via_relay) {
     auto channel = std::make_shared<EncryptedChannel>(sock_fd);
     PeerHandshakeInfo peer_hs;
     if (!channel->handshake(is_server, handshake_id_, peer_hs)) {
@@ -844,6 +924,7 @@ void LanhubEngine::run_peer_session(int sock_fd, bool is_server, std::string rem
     session->peer_os = peer_hs.os_name;
     session->peer_ip = remote_ip;
     session->peer_fp = peer_hs.fingerprint_hex;
+    session->via_relay = via_relay;
     session->channel = channel;
 
     std::shared_ptr<PeerSession> displaced_session;
@@ -864,7 +945,15 @@ void LanhubEngine::run_peer_session(int sock_fd, bool is_server, std::string rem
         p.device_id = session->peer_id;
         p.device_name = session->peer_name;
         p.os_name = session->peer_os;
-        if (!remote_ip.empty()) p.ip_address = remote_ip;
+        if (!via_relay && !remote_ip.empty()) {
+            p.ip_address = remote_ip;
+            p.seen_on_lan = true;
+            p.last_lan_seen = std::chrono::steady_clock::now();
+        } else if (via_relay) {
+            p.seen_on_relay = true;
+            if (p.ip_address.empty()) p.ip_address = "relay";
+        }
+        p.via_relay = via_relay;
         p.fp_short = session->peer_fp.substr(0, 12);
         p.paired = trusted_now;
         p.connected = true;
@@ -878,6 +967,7 @@ void LanhubEngine::run_peer_session(int sock_fd, bool is_server, std::string rem
     emit_log(
         "info",
         "Encrypted channel established with " + session->peer_name +
+            (via_relay ? " [RELAY]" : " [LAN]") +
             (trusted_now ? " (trusted)" : " (unpaired)")
     );
     emit_peers_changed();
@@ -1536,7 +1626,14 @@ void LanhubEngine::sync_and_prune_loop() {
 
         bool changed = false;
         std::vector<std::shared_ptr<PeerSession>> trusted_sessions;
-        std::vector<std::pair<std::string, uint16_t>> reconnect_targets;
+        struct ReconnectTarget {
+            std::string peer_id;
+            std::string ip;
+            uint16_t port = 53317;
+            bool seen_lan = false;
+            bool seen_relay = false;
+        };
+        std::vector<ReconnectTarget> reconnect_targets;
 
         auto now = std::chrono::steady_clock::now();
         ++ticks;
@@ -1545,14 +1642,29 @@ void LanhubEngine::sync_and_prune_loop() {
             std::lock_guard<std::mutex> lock(state_mutex_);
             for (auto it = peers_.begin(); it != peers_.end();) {
                 bool has_live_session = sessions_.count(it->first) > 0;
-                if (!has_live_session && (now - it->second.last_seen > kPeerTimeout)) {
+                if (it->second.seen_on_lan && (now - it->second.last_lan_seen > kPeerTimeout)) {
+                    it->second.seen_on_lan = false;
+                    if (it->second.seen_on_relay) {
+                        it->second.via_relay = true;
+                        changed = true;
+                    }
+                }
+                if (!has_live_session && !it->second.seen_on_lan && !it->second.seen_on_relay &&
+                    (now - it->second.last_seen > kPeerTimeout)) {
                     it = peers_.erase(it);
                     changed = true;
                 } else {
-                    if (ticks % 4 == 0 && it->second.paired && !has_live_session && !it->second.ip_address.empty()) {
+                    if (ticks % 4 == 0 && it->second.paired && !has_live_session &&
+                        (it->second.seen_on_lan || it->second.seen_on_relay)) {
                         /* Prefer smaller device_id to avoid dual connect races; fallback every 8 ticks */
                         if (identity_.device_id < it->first || ticks % 8 == 0) {
-                            reconnect_targets.emplace_back(it->second.ip_address, it->second.service_port);
+                            reconnect_targets.push_back(ReconnectTarget{
+                                it->first,
+                                it->second.ip_address,
+                                it->second.service_port,
+                                it->second.seen_on_lan,
+                                it->second.seen_on_relay
+                            });
                         }
                     }
                     ++it;
@@ -1560,7 +1672,8 @@ void LanhubEngine::sync_and_prune_loop() {
             }
 
             if (ticks % 4 == 0) { /* every 2 seconds */
-                for (const auto& [id, s] : sessions_) {
+                for (const auto& kv : sessions_) {
+                    const auto& s = kv.second;
                     if (s && s->active.load() && s->trusted.load()) {
                         trusted_sessions.push_back(s);
                     }
@@ -1569,7 +1682,6 @@ void LanhubEngine::sync_and_prune_loop() {
         }
 
         if (changed) {
-            emit_log("info", "Pruned timed-out LAN peer");
             emit_peers_changed();
         }
 
@@ -1578,15 +1690,454 @@ void LanhubEngine::sync_and_prune_loop() {
         }
 
         for (const auto& target : reconnect_targets) {
-            const std::string ip = target.first;
-            const uint16_t port = target.second;
+            std::string peer_id = target.peer_id;
+            std::string ip = target.ip;
+            uint16_t port = target.port;
+            bool seen_lan = target.seen_lan;
+            bool seen_relay = target.seen_relay;
             std::lock_guard<std::mutex> wlock(worker_mutex_);
-            worker_threads_.emplace_back([this, ip, port]() {
-                int fd = tcp_connect_ipv4(ip, port, 2000);
+            worker_threads_.emplace_back([this, peer_id, ip, port, seen_lan, seen_relay]() {
+                int fd = -1;
+                bool via_relay = false;
+                if (seen_lan && !ip.empty() && ip != "relay") {
+                    fd = tcp_connect_ipv4(ip, port, 2000);
+                }
+                if (fd < 0 && seen_relay) {
+                    fd = open_relay_tunnel(peer_id);
+                    via_relay = (fd >= 0);
+                }
                 if (fd >= 0) {
-                    run_peer_session(fd, false, ip, false);
+                    run_peer_session(fd, false, via_relay ? "relay" : ip, false, via_relay);
                 }
             });
+        }
+    }
+}
+
+void LanhubEngine::load_relay_config() {
+    if (data_dir_.empty()) return;
+    try {
+        std::filesystem::path p = std::filesystem::path(data_dir_) / "relay.cfg";
+        if (!std::filesystem::exists(p)) return;
+        std::ifstream in(p);
+        std::string host_line, port_line, token_line;
+        std::getline(in, host_line);
+        std::getline(in, port_line);
+        std::getline(in, token_line);
+        host_line = trim(host_line);
+        port_line = trim(port_line);
+        token_line = trim(token_line);
+        uint16_t port = 0;
+        if (!port_line.empty()) {
+            try { port = static_cast<uint16_t>(std::stoi(port_line)); } catch (...) { port = 0; }
+        }
+        std::lock_guard<std::mutex> lock(relay_mutex_);
+        if (!host_line.empty() && port > 0) {
+            relay_host_ = host_line;
+            relay_port_ = port;
+            relay_token_ = token_line;
+            relay_status_text_ = "连接中继中...";
+        }
+    } catch (...) {
+    }
+}
+
+void LanhubEngine::save_relay_config_locked() const {
+    if (data_dir_.empty()) return;
+    try {
+        std::filesystem::path dir(data_dir_);
+        std::filesystem::create_directories(dir);
+        std::filesystem::path p = dir / "relay.cfg";
+        if (relay_host_.empty() || relay_port_ == 0) {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+            return;
+        }
+        std::ofstream out(p, std::ios::trunc);
+        if (out.is_open()) {
+            out << relay_host_ << "\n" << relay_port_ << "\n" << relay_token_ << "\n";
+        }
+    } catch (...) {
+    }
+}
+
+bool LanhubEngine::set_relay_config(const std::string& host, uint16_t port, const std::string& token) {
+    std::string clean_host = trim(host);
+    std::string clean_token = trim(token);
+    bool enabled = (!clean_host.empty() && port > 0);
+    int fd_to_close = -1;
+    {
+        std::lock_guard<std::mutex> lock(relay_mutex_);
+        relay_host_ = enabled ? clean_host : "";
+        relay_port_ = enabled ? port : 0;
+        relay_token_ = enabled ? clean_token : "";
+        relay_connected_ = false;
+        relay_status_text_ = enabled ? ("正在连接 " + relay_host_ + ":" + std::to_string(relay_port_)) : "未配置（仅局域网）";
+        fd_to_close = relay_ctrl_fd_;
+        relay_ctrl_fd_ = -1;
+        save_relay_config_locked();
+        relay_generation_.fetch_add(1);
+    }
+    if (fd_to_close >= 0) {
+        tcp_close_fd(fd_to_close);
+    }
+    emit_log("info", enabled ? ("Relay server configured: " + clean_host + ":" + std::to_string(port) + " (LAN still active)")
+                             : "Relay server cleared (LAN-only mode)");
+    emit_relay_status();
+    return true;
+}
+
+std::string LanhubEngine::get_relay_config_json() const {
+    std::lock_guard<std::mutex> lock(relay_mutex_);
+    bool enabled = (!relay_host_.empty() && relay_port_ > 0);
+    std::string out;
+    out.reserve(256);
+    out.append("{\"enabled\":");
+    out.append(enabled ? "true" : "false");
+    out.append(",\"connected\":");
+    out.append(relay_connected_ ? "true" : "false");
+    out.append(",\"host\":");
+    out.append(json::quote(relay_host_));
+    out.append(",\"port\":");
+    out.append(std::to_string(relay_port_));
+    out.append(",\"token\":");
+    out.append(json::quote(relay_token_));
+    out.append(",\"status\":");
+    out.append(json::quote(relay_status_text_));
+    out.push_back('}');
+    return out;
+}
+
+void LanhubEngine::emit_relay_status() {
+    emit_event(LANHUB_EVENT_RELAY_STATUS, get_relay_config_json());
+}
+
+int LanhubEngine::open_relay_tunnel(const std::string& target_peer_id) {
+    std::string host, token;
+    uint16_t port = 0;
+    {
+        std::lock_guard<std::mutex> lock(relay_mutex_);
+        host = relay_host_;
+        port = relay_port_;
+        token = relay_token_;
+    }
+    if (host.empty() || port == 0) return -1;
+
+    int fd = tcp_connect_host(host, port, 4000);
+    if (fd < 0) return -1;
+
+    std::string ch_line;
+    if (tcp_recv_line_timeout(fd, ch_line, 5000) != 1) {
+        tcp_close_fd(fd);
+        return -1;
+    }
+    auto ch = json::parse_flat_object(ch_line);
+    std::string nonce = ch["nonce"];
+    if (ch["type"] != "relay_challenge" || nonce.empty()) {
+        tcp_close_fd(fd);
+        return -1;
+    }
+
+    std::string tid = crypto::generate_nonce_hex(12);
+    std::string room = relay_room_id(token);
+    std::string auth = relay_auth_mac(token, nonce, tid);
+    std::string req = "{\"type\":\"relay_open\",\"tunnel_id\":" + json::quote(tid) +
+                      ",\"from_id\":" + json::quote(identity_.device_id) +
+                      ",\"to_id\":" + json::quote(target_peer_id) +
+                      ",\"room\":" + json::quote(room) +
+                      ",\"auth\":" + json::quote(auth) + "}";
+    if (!tcp_send_line(fd, req)) {
+        tcp_close_fd(fd);
+        return -1;
+    }
+
+    std::string resp_line;
+    if (tcp_recv_line_timeout(fd, resp_line, 12000) != 1) {
+        tcp_close_fd(fd);
+        return -1;
+    }
+    auto resp = json::parse_flat_object(resp_line);
+    if (resp["type"] != "relay_ready") {
+        tcp_close_fd(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int LanhubEngine::accept_relay_tunnel(const std::string& tunnel_id) {
+    std::string host, token;
+    uint16_t port = 0;
+    {
+        std::lock_guard<std::mutex> lock(relay_mutex_);
+        host = relay_host_;
+        port = relay_port_;
+        token = relay_token_;
+    }
+    if (host.empty() || port == 0) return -1;
+
+    int fd = tcp_connect_host(host, port, 4000);
+    if (fd < 0) return -1;
+
+    std::string ch_line;
+    if (tcp_recv_line_timeout(fd, ch_line, 5000) != 1) {
+        tcp_close_fd(fd);
+        return -1;
+    }
+    auto ch = json::parse_flat_object(ch_line);
+    std::string nonce = ch["nonce"];
+    if (ch["type"] != "relay_challenge" || nonce.empty()) {
+        tcp_close_fd(fd);
+        return -1;
+    }
+
+    std::string room = relay_room_id(token);
+    std::string auth = relay_auth_mac(token, nonce, tunnel_id);
+    std::string req = "{\"type\":\"relay_accept\",\"tunnel_id\":" + json::quote(tunnel_id) +
+                      ",\"device_id\":" + json::quote(identity_.device_id) +
+                      ",\"room\":" + json::quote(room) +
+                      ",\"auth\":" + json::quote(auth) + "}";
+    if (!tcp_send_line(fd, req)) {
+        tcp_close_fd(fd);
+        return -1;
+    }
+
+    std::string resp_line;
+    if (tcp_recv_line_timeout(fd, resp_line, 8000) != 1) {
+        tcp_close_fd(fd);
+        return -1;
+    }
+    auto resp = json::parse_flat_object(resp_line);
+    if (resp["type"] != "relay_ready") {
+        tcp_close_fd(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void LanhubEngine::relay_loop() {
+    using namespace std::chrono_literals;
+    while (running_.load()) {
+        std::string host, token;
+        uint16_t port = 0;
+        uint64_t gen = relay_generation_.load();
+        {
+            std::lock_guard<std::mutex> lock(relay_mutex_);
+            host = relay_host_;
+            port = relay_port_;
+            token = relay_token_;
+        }
+
+        if (host.empty() || port == 0) {
+            std::this_thread::sleep_for(250ms);
+            continue;
+        }
+
+        int fd = tcp_connect_host(host, port, 4000);
+        if (fd < 0) {
+            {
+                std::lock_guard<std::mutex> lock(relay_mutex_);
+                if (relay_generation_.load() == gen) {
+                    relay_connected_ = false;
+                    relay_status_text_ = "无法连接 " + host + ":" + std::to_string(port) + "（重试中）";
+                }
+            }
+            emit_relay_status();
+            for (int i = 0; i < 12 && running_.load() && relay_generation_.load() == gen; ++i) {
+                std::this_thread::sleep_for(250ms);
+            }
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(relay_mutex_);
+            if (relay_generation_.load() != gen || !running_.load()) {
+                tcp_close_fd(fd);
+                continue;
+            }
+            relay_ctrl_fd_ = fd;
+        }
+
+        bool registered = false;
+        std::string err_text;
+        std::string line;
+        if (tcp_recv_line_timeout(fd, line, 6000) == 1) {
+            auto ch = json::parse_flat_object(line);
+            std::string nonce = ch["nonce"];
+            if (ch["type"] == "relay_challenge" && !nonce.empty()) {
+                std::string room = relay_room_id(token);
+                std::string auth = relay_auth_mac(token, nonce, identity_.device_id);
+                std::string reg = "{\"type\":\"relay_register\",\"device_id\":" + json::quote(identity_.device_id) +
+                                  ",\"device_name\":" + json::quote(identity_.device_name) +
+                                  ",\"os\":" + json::quote(identity_.os_name) +
+                                  ",\"fp_short\":" + json::quote(identity_.fp_short) +
+                                  ",\"room\":" + json::quote(room) +
+                                  ",\"auth\":" + json::quote(auth) + "}";
+                if (tcp_send_line(fd, reg) && tcp_recv_line_timeout(fd, line, 6000) == 1) {
+                    auto resp = json::parse_flat_object(line);
+                    if (resp["type"] == "relay_ok") {
+                        registered = true;
+                    } else {
+                        err_text = resp["error"].empty() ? "鉴权失败" : resp["error"];
+                    }
+                }
+            }
+        }
+
+        if (!registered) {
+            {
+                std::lock_guard<std::mutex> lock(relay_mutex_);
+                if (relay_ctrl_fd_ == fd) relay_ctrl_fd_ = -1;
+                if (relay_generation_.load() == gen) {
+                    relay_connected_ = false;
+                    relay_status_text_ = (err_text == "invalid_token") ? "接入密钥错误" : "中继握手失败（重试中）";
+                }
+            }
+            tcp_close_fd(fd);
+            emit_relay_status();
+            for (int i = 0; i < 16 && running_.load() && relay_generation_.load() == gen; ++i) {
+                std::this_thread::sleep_for(250ms);
+            }
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(relay_mutex_);
+            if (relay_generation_.load() == gen) {
+                relay_connected_ = true;
+                relay_status_text_ = "已连接 " + host + ":" + std::to_string(port);
+            }
+        }
+        emit_log("info", "Connected to additive relay server " + host + ":" + std::to_string(port));
+        emit_relay_status();
+
+        auto last_ping = std::chrono::steady_clock::now();
+        while (running_.load() && relay_generation_.load() == gen) {
+            int rc = tcp_recv_line_timeout(fd, line, 2000);
+            if (rc < 0) break;
+            if (rc == 0) {
+                auto now = std::chrono::steady_clock::now();
+                if (now - last_ping >= std::chrono::seconds(20)) {
+                    last_ping = now;
+                    if (!tcp_send_line(fd, "{\"type\":\"relay_ping\"}")) break;
+                }
+                continue;
+            }
+
+            auto msg = json::parse_flat_object(line);
+            std::string type = msg["type"];
+            if (type == "relay_peers") {
+                auto peer_objs = split_json_objects_array(line, "peers");
+                std::map<std::string, bool> present;
+                bool changed = false;
+                auto now = std::chrono::steady_clock::now();
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    for (const auto& obj_str : peer_objs) {
+                        auto f = json::parse_flat_object(obj_str);
+                        std::string pid = f["device_id"];
+                        if (pid.empty() || pid == identity_.device_id) continue;
+                        present[pid] = true;
+                        bool is_trusted = trusted_peers_.count(pid) > 0;
+                        auto it = peers_.find(pid);
+                        if (it == peers_.end()) {
+                            PeerInfo info;
+                            info.device_id = pid;
+                            info.device_name = f["device_name"].empty() ? "Remote Device" : f["device_name"];
+                            info.os_name = f["os"].empty() ? "unknown" : f["os"];
+                            info.ip_address = "relay";
+                            info.service_port = 0;
+                            info.fp_short = f["fp_short"];
+                            info.paired = is_trusted;
+                            info.connected = sessions_.count(pid) > 0;
+                            info.seen_on_lan = false;
+                            info.seen_on_relay = true;
+                            info.via_relay = true;
+                            info.last_seen = now;
+                            peers_.emplace(pid, std::move(info));
+                            changed = true;
+                        } else {
+                            PeerInfo& info = it->second;
+                            if (!info.seen_on_relay) changed = true;
+                            info.seen_on_relay = true;
+                            info.last_seen = now;
+                            if (!f["device_name"].empty() && info.device_name != f["device_name"]) {
+                                info.device_name = f["device_name"];
+                                changed = true;
+                            }
+                            if (!f["fp_short"].empty() && info.fp_short != f["fp_short"]) {
+                                info.fp_short = f["fp_short"];
+                                changed = true;
+                            }
+                            if (info.paired != is_trusted) {
+                                info.paired = is_trusted;
+                                changed = true;
+                            }
+                            if (!info.seen_on_lan && !info.connected) {
+                                info.via_relay = true;
+                            }
+                        }
+                    }
+
+                    for (auto it = peers_.begin(); it != peers_.end();) {
+                        if (it->second.seen_on_relay && present.count(it->first) == 0) {
+                            it->second.seen_on_relay = false;
+                            bool has_live = sessions_.count(it->first) > 0;
+                            if (!it->second.seen_on_lan && !has_live) {
+                                it = peers_.erase(it);
+                                changed = true;
+                                continue;
+                            }
+                            changed = true;
+                        }
+                        ++it;
+                    }
+                }
+                if (changed) emit_peers_changed();
+            } else if (type == "relay_incoming") {
+                std::string tid = msg["tunnel_id"];
+                if (!tid.empty()) {
+                    std::lock_guard<std::mutex> wlock(worker_mutex_);
+                    worker_threads_.emplace_back([this, tid]() {
+                        int tfd = accept_relay_tunnel(tid);
+                        if (tfd >= 0) {
+                            run_peer_session(tfd, true, "relay", false, true);
+                        }
+                    });
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(relay_mutex_);
+            if (relay_ctrl_fd_ == fd) relay_ctrl_fd_ = -1;
+            relay_connected_ = false;
+            if (relay_generation_.load() == gen && !relay_host_.empty() && relay_port_ > 0) {
+                relay_status_text_ = "中继已断开（重连中）";
+            }
+        }
+        tcp_close_fd(fd);
+
+        /* Clear relay-only peers that have no live session */
+        bool peers_pruned = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            for (auto it = peers_.begin(); it != peers_.end();) {
+                if (it->second.seen_on_relay) {
+                    it->second.seen_on_relay = false;
+                    if (!it->second.seen_on_lan && sessions_.count(it->first) == 0) {
+                        it = peers_.erase(it);
+                        peers_pruned = true;
+                        continue;
+                    }
+                }
+                ++it;
+            }
+        }
+        if (peers_pruned) emit_peers_changed();
+        emit_relay_status();
+
+        for (int i = 0; i < 12 && running_.load() && relay_generation_.load() == gen; ++i) {
+            std::this_thread::sleep_for(250ms);
         }
     }
 }
@@ -1720,6 +2271,8 @@ std::string LanhubEngine::serialize_peers_locked() const {
         out.append(p.paired ? "true" : "false");
         out.append(",\"connected\":");
         out.append(p.connected ? "true" : "false");
+        out.append(",\"via_relay\":");
+        out.append(p.via_relay ? "true" : "false");
         out.append(",\"battery_pct\":");
         out.append(std::to_string(p.battery_pct));
         out.append(",\"is_charging\":");

@@ -27,12 +27,16 @@ struct PeerInfo {
     std::string fp_short;
     bool paired = false;
     bool connected = false;
+    bool seen_on_lan = false;
+    bool seen_on_relay = false;
+    bool via_relay = false;
     int32_t battery_pct = -1;
     bool is_charging = false;
     uint64_t net_rx_bps = 0;
     uint64_t net_tx_bps = 0;
     int32_t unread_notifications = -1;
     std::chrono::steady_clock::time_point last_seen;
+    std::chrono::steady_clock::time_point last_lan_seen;
 };
 
 struct TrustedPeer {
@@ -48,6 +52,7 @@ struct PeerSession {
     std::string peer_os;
     std::string peer_ip;
     std::string peer_fp;
+    bool via_relay = false;
     std::shared_ptr<EncryptedChannel> channel;
     std::atomic<bool> trusted{false};
     std::atomic<bool> active{true};
@@ -132,6 +137,10 @@ public:
     );
     bool remote_send_input(const std::string& peer_device_id, const std::string& input_json);
 
+    /* Optional Additive Relay Server (LAN remains active alongside relay) */
+    bool set_relay_config(const std::string& host, uint16_t port, const std::string& token);
+    std::string get_relay_config_json() const;
+
     const std::string& device_id() const { return identity_.device_id; }
     const std::string& fp_short() const { return identity_.fp_short; }
     uint16_t service_port() const { return identity_.service_port; }
@@ -148,7 +157,13 @@ private:
     void on_beacon(const DiscoveredBeacon& beacon);
     void accept_loop();
     void sync_and_prune_loop();
-    void run_peer_session(int sock_fd, bool is_server, std::string remote_ip, bool initiate_pair);
+    void relay_loop();
+    void load_relay_config();
+    void save_relay_config_locked() const;
+    void emit_relay_status();
+    int open_relay_tunnel(const std::string& target_peer_id);
+    int accept_relay_tunnel(const std::string& tunnel_id);
+    void run_peer_session(int sock_fd, bool is_server, std::string remote_ip, bool initiate_pair, bool via_relay = false);
     void handle_json_message(const std::shared_ptr<PeerSession>& session, const std::string& msg_json);
     void handle_binary_chunk(const std::shared_ptr<PeerSession>& session, const std::string& transfer_id, const std::vector<uint8_t>& bytes);
     void push_status_to_session(const std::shared_ptr<PeerSession>& session);
@@ -218,6 +233,17 @@ private:
     std::unique_ptr<DiscoveryService> discovery_;
     std::thread accept_thread_;
     std::thread sync_thread_;
+    std::thread relay_thread_;
+
+    /* Additive relay server state */
+    mutable std::mutex relay_mutex_;
+    std::string relay_host_;
+    uint16_t relay_port_ = 0;
+    std::string relay_token_;
+    bool relay_connected_ = false;
+    std::string relay_status_text_ = "未配置（仅局域网）";
+    int relay_ctrl_fd_ = -1;
+    std::atomic<uint64_t> relay_generation_{0};
 
     std::mutex worker_mutex_;
     std::vector<std::thread> worker_threads_;

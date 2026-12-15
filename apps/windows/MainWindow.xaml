@@ -17,6 +17,7 @@
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <CheckBox x:Name="AllowUnattendedRemoteCheck" Content="允许免确认远控" IsChecked="True" VerticalAlignment="Center" Margin="0,0,12,0" />
+                    <Button x:Name="RelayConfigBtn" Content="中继服务器" Padding="10,5" Margin="0,0,8,0" Click="OnRelayConfigClick" />
                     <Button Content="重新扫描" Padding="12,5" Margin="0,0,8,0" Click="OnScanClick" />
                     <Button Content="选择原图发送" Padding="12,5" Click="OnSendImagesAllClick" />
                 </StackPanel>

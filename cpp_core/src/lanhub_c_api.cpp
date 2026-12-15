@@ -7,6 +7,8 @@
 
 struct LanhubHandle {
     lanhub::LanhubEngine engine;
+    std::mutex cache_mutex;
+    std::string relay_config_cache;
 
     explicit LanhubHandle(const LanhubConfig& cfg) : engine(cfg) {}
 };
@@ -181,6 +183,23 @@ int32_t lanhub_remote_send_input(
 ) {
     if (handle == nullptr || peer_device_id == nullptr || input_json == nullptr) return -1;
     return handle->engine.remote_send_input(peer_device_id, input_json) ? 0 : -1;
+}
+
+int32_t lanhub_set_relay_config(
+    LanhubHandle* handle,
+    const char* host,
+    uint16_t port,
+    const char* token
+) {
+    if (handle == nullptr) return -1;
+    return handle->engine.set_relay_config(host ? host : "", port, token ? token : "") ? 0 : -1;
+}
+
+const char* lanhub_get_relay_config_json(LanhubHandle* handle) {
+    if (handle == nullptr) return "{}";
+    std::lock_guard<std::mutex> lock(handle->cache_mutex);
+    handle->relay_config_cache = handle->engine.get_relay_config_json();
+    return handle->relay_config_cache.c_str();
 }
 
 const char* lanhub_get_device_id(const LanhubHandle* handle) {

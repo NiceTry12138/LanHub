@@ -17,6 +17,7 @@ internal static class LanHubNative
     public const int EVENT_NOTIFICATIONS_RECEIVED = 8;
     public const int EVENT_REMOTE_SESSION = 9;
     public const int EVENT_REMOTE_INPUT = 10;
+    public const int EVENT_RELAY_STATUS = 11;
 
     public const byte CODEC_H264_ANNEXB = 1;
     public const byte CODEC_JPEG = 2;
@@ -107,6 +108,12 @@ internal static class LanHubNative
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int lanhub_remote_send_input(IntPtr handle, IntPtr peerDeviceId, IntPtr inputJson);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int lanhub_set_relay_config(IntPtr handle, IntPtr host, ushort port, IntPtr token);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr lanhub_get_relay_config_json(IntPtr handle);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void lanhub_trigger_scan(IntPtr handle);

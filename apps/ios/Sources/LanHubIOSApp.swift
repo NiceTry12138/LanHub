@@ -27,6 +27,10 @@ struct IOSRootView: View {
     @ObservedObject var vm: LanHubIOSViewModel
     @State private var pinInputText = ""
     @State private var selectedPhotos: [PhotosPickerItem] = []
+    @State private var showRelaySheet = false
+    @State private var relayHostDraft = ""
+    @State private var relayPortDraft = "53320"
+    @State private var relayTokenDraft = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -53,6 +57,55 @@ struct IOSRootView: View {
         }
         .fullScreenCover(item: $vm.remoteTarget) { target in
             IOSRemoteViewerSheet(vm: vm, target: target)
+        }
+        .sheet(isPresented: $showRelaySheet) {
+            NavigationStack {
+                Form {
+                    Section("说明") {
+                        Text("默认使用局域网直连。配置中继服务器后将额外接入不同局域网设备（同局域网仍优先直连）。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Text("状态：\(vm.relayStatus)")
+                            .font(.footnote.bold())
+                            .foregroundStyle(vm.relayConnected ? .green : .orange)
+                    }
+                    Section("服务器配置") {
+                        TextField("服务器 IP 或域名", text: $relayHostDraft)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        TextField("端口（默认 53320）", text: $relayPortDraft)
+                            .keyboardType(.numberPad)
+                        TextField("接入密钥 Token（可选）", text: $relayTokenDraft)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
+                    Section {
+                        Button("保存并连接") {
+                            let port = UInt16(relayPortDraft.trimmingCharacters(in: .whitespaces)) ?? 53320
+                            vm.saveRelayConfig(host: relayHostDraft, port: port, token: relayTokenDraft)
+                            showRelaySheet = false
+                        }
+                        .disabled(relayHostDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if vm.relayEnabled {
+                            Button("清除（仅局域网）", role: .destructive) {
+                                vm.saveRelayConfig(host: "", port: 0, token: "")
+                                showRelaySheet = false
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("中继服务器")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showRelaySheet = false }
+                    }
+                }
+                .onAppear {
+                    relayHostDraft = vm.relayHost
+                    relayPortDraft = vm.relayPort > 0 ? String(vm.relayPort) : "53320"
+                    relayTokenDraft = vm.relayToken
+                }
+            }
         }
         .sheet(item: $vm.pinDisplay) { state in
             VStack(spacing: 16) {
@@ -116,7 +169,8 @@ struct IOSRootView: View {
                                         .font(.caption)
                                         .foregroundStyle(peer.paired && peer.connected ? .green : .orange)
                                 }
-                                Text("\(peer.os.uppercased()) · \(peer.ip):\(peer.port) · FP \(peer.fp_short)")
+                                let epStr = (peer.via_relay ?? false) ? "服务器中继" : "\(peer.ip):\(peer.port)"
+                                Text("\(peer.os.uppercased()) · \(epStr) · FP \(peer.fp_short)")
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                                 let bat = peer.battery_pct >= 0 ? "\(peer.battery_pct)%\(peer.is_charging ? " ⚡" : "")" : "--"
@@ -147,7 +201,12 @@ struct IOSRootView: View {
             }
             .navigationTitle("LanHub")
             .toolbar {
-                Button { vm.triggerScan() } label: { Image(systemName: "arrow.clockwise") }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button(vm.relayConnected ? "中继已连" : (vm.relayEnabled ? "中继中" : "中继")) {
+                        showRelaySheet = true
+                    }
+                    Button { vm.triggerScan() } label: { Image(systemName: "arrow.clockwise") }
+                }
             }
         }
     }

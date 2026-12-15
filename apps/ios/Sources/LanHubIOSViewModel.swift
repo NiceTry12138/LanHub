@@ -10,6 +10,7 @@ struct IOSPeerDevice: Identifiable, Decodable, Equatable {
     let fp_short: String
     let paired: Bool
     let connected: Bool
+    let via_relay: Bool?
     let battery_pct: Int32
     let is_charging: Bool
     let net_rx_bps: UInt64
@@ -108,6 +109,15 @@ struct IOSLogEntry: Identifiable {
     let message: String
 }
 
+private struct IOSRelayConfigPayload: Decodable {
+    let enabled: Bool
+    let connected: Bool
+    let host: String
+    let port: UInt16
+    let token: String
+    let status: String
+}
+
 @MainActor
 final class LanHubIOSViewModel: ObservableObject {
     @Published var isRunning = false
@@ -127,6 +137,12 @@ final class LanHubIOSViewModel: ObservableObject {
     @Published var logs: [IOSLogEntry] = []
     @Published var remoteTarget: IOSRemoteTarget?
     @Published var remoteFrameImage: UIImage?
+    @Published var relayEnabled = false
+    @Published var relayConnected = false
+    @Published var relayHost = ""
+    @Published var relayPort: UInt16 = 53320
+    @Published var relayToken = ""
+    @Published var relayStatus = "未配置（仅局域网）"
 
     private var handle: OpaquePointer?
     private let metricsCollector = IOSSystemMetricsCollector()
@@ -192,6 +208,34 @@ final class LanHubIOSViewModel: ObservableObject {
             let vm = Unmanaged<LanHubIOSViewModel>.fromOpaque(userData).takeUnretainedValue()
             vm.handleIncomingVideoFrame(codec: codec, data: data)
         }, ud)
+
+        if let cfgPtr = lanhub_get_relay_config_json(h) {
+            applyRelayConfigJson(String(cString: cfgPtr))
+        }
+    }
+
+    func saveRelayConfig(host: String, port: UInt16, token: String) {
+        guard let h = handle else { return }
+        host.withCString { hPtr in
+            token.withCString { tPtr in
+                _ = lanhub_set_relay_config(h, hPtr, port, tPtr)
+            }
+        }
+        if let cfgPtr = lanhub_get_relay_config_json(h) {
+            applyRelayConfigJson(String(cString: cfgPtr))
+        }
+        showBanner(host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "已清除中继（仅局域网）" : "已保存中继 \(host):\(port)")
+    }
+
+    private func applyRelayConfigJson(_ json: String) {
+        guard let data = json.data(using: .utf8),
+              let cfg = try? JSONDecoder().decode(IOSRelayConfigPayload.self, from: data) else { return }
+        relayEnabled = cfg.enabled
+        relayConnected = cfg.connected
+        relayHost = cfg.host
+        relayPort = cfg.port == 0 ? 53320 : cfg.port
+        relayToken = cfg.token
+        relayStatus = cfg.status
     }
 
     func onForeground() {
@@ -316,8 +360,9 @@ final class LanHubIOSViewModel: ObservableObject {
         videoDecoder.reset()
         remoteFrameImage = nil
         remoteTarget = IOSRemoteTarget(peerId: peer.device_id, peerName: peer.device_name, peerOs: peer.os)
+        let isRelay = peer.via_relay ?? false
         peer.device_id.withCString { ptr in
-            _ = lanhub_remote_request_start(h, ptr, 25, 1280, 3000)
+            _ = lanhub_remote_request_start(h, ptr, isRelay ? 15 : 25, isRelay ? 960 : 1280, isRelay ? 1500 : 3000)
         }
     }
 
@@ -449,6 +494,8 @@ final class LanHubIOSViewModel: ObservableObject {
                 remoteFrameImage = nil
                 videoDecoder.reset()
             }
+        case LANHUB_EVENT_RELAY_STATUS:
+            applyRelayConfigJson(json)
         default:
             break
         }
