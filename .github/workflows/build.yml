@@ -255,6 +255,8 @@ jobs:
         run: |
           cmake -S apps/linux -B build_linux -DCMAKE_BUILD_TYPE=Release
           cmake --build build_linux --parallel
+          g++ -std=c++20 -O2 -Wall -Wextra -pthread -DLANHUB_RELAY_SELF_TEST -Icpp_core/src relay_server/main.cpp cpp_core/src/crypto.cpp -o /tmp/lanhub_relay_test
+          /tmp/lanhub_relay_test
           g++ -std=c++20 -O2 -Wall -Wextra -pthread -Icpp_core/src relay_server/main.cpp cpp_core/src/crypto.cpp -o "lanhub-relay-linux-amd64-${RELEASE_TAG}"
           aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -pthread -Icpp_core/src relay_server/main.cpp cpp_core/src/crypto.cpp -o "lanhub-relay-linux-arm64-${RELEASE_TAG}"
 
